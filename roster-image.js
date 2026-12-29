@@ -66,13 +66,13 @@ export function createRosterImage(ctx) {
   section.innerHTML =
     '<div id="riNotice" aria-live="polite"></div>' +
     '<div class="card">' +
-      '<h2 class="card-title">새 표 올리기</h2>' +
+      '<h2 class="card-title">파일 올리기</h2>' +
       '<button id="riUpload" type="button" class="ri-upload">' +
         '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7 9m5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>' +
         '<b id="riUploadLabel">눌러서 파일 선택</b>' +
-        '<span>담당층 표 사진 · 캡처 이미지, 엑셀 · CSV</span>' +
+        '<span>근무표 사진 · 캡처 이미지, 엑셀 · CSV · JSON</span>' +
       '</button>' +
-      '<input id="riFile" type="file" accept="image/*,.xlsx,.xls,.csv" hidden>' +
+      '<input id="riFile" type="file" accept="image/*,.xlsx,.xls,.csv,.json,application/json" hidden>' +
     '</div>' +
     '<div class="card ri-current">' +
       '<div class="ri-head"><h2 class="card-title">담당층 확인 <small id="riMonth"></small></h2><span id="riMeta"></span></div>' +
@@ -502,14 +502,14 @@ export function createRosterImage(ctx) {
   /* ---------- 이벤트 ---------- */
   function choose(file) {
     if (!file) return;
-    if (/\.(xlsx|xls|csv)$/i.test(file.name)) {
+    if (/\.(xlsx|xls|csv|json)$/i.test(file.name)) {
       ctx.importExcel(file);
     } else if ((file.type || "").startsWith("image/") || /\.(jpe?g|png|webp|gif|heic|heif|bmp)$/i.test(file.name)) {
       selectImage(file);
     } else if (/\.pdf$/i.test(file.name) || file.type === "application/pdf") {
       toast("PDF는 화면을 캡처해 이미지로 올려 주세요.");
     } else {
-      toast("이미지, 엑셀(.xlsx, .xls) 또는 CSV 파일을 선택해 주세요.");
+      toast("이미지, 엑셀(.xlsx, .xls), CSV 또는 JSON 파일을 선택해 주세요.");
     }
   }
   $("riUpload").addEventListener("click", () => $("riFile").click());

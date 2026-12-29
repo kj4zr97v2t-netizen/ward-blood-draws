@@ -1,7 +1,7 @@
 // 병동 채혈 현황 — Firebase Realtime Database 실시간 동기화 / 미리보기(localStorage) 모드
 import { FIREBASE_CONFIG, APP_PIN } from "./firebase-config.js";
-import { createRoster } from "./roster.js?v=20261229";
-import { createShare } from "./share.js?v=20261229";
+import { createRoster } from "./roster.js?v=20261229b";
+import { createShare } from "./share.js?v=20261229b";
 
 /* ---------------- 병동 목록 ---------------- */
 const GROUPS = [
@@ -330,9 +330,12 @@ function wardCardHTML(w) {
     if (r.barcode) sub += ` · 바코드 ${BARCODE_LABEL[r.barcode]}`;
   }
   const memo = r.memo ? `<div class="ward-memo">${esc(r.memo)}</div>` : "";
+  const who = roster?.assigneeText ? roster.assigneeText(w) : "";
+  const assignee = who ? `<div class="ward-assignee">담당 ${esc(who)}</div>` : "";
   return `<button type="button" class="ward-card st-${r.status}" data-ward="${w}" aria-label="${w}병동 입력">
     <div class="ward-top"><span class="ward-name">${w}병동</span><span class="badges">${badges.join("")}</span></div>
     <div class="ward-sub${muted ? " muted" : ""}">${esc(sub)}</div>
+    ${assignee}
     ${memo}
   </button>`;
 }
@@ -802,6 +805,7 @@ function initExtras() {
     getMode: () => state.mode,
     getFb: () => fb,
     getEditingWard: () => state.editing?.ward || null,
+    onRosterChange: () => { renderWards(); if (state.editing) roster?.renderWardHint(); },
   });
   createShare({ $, toast, checkDateRollover, getToday: () => state.today, WARDS, dayStats, getRecord, kstWeekday });
 }

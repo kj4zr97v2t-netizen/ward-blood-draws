@@ -1,995 +1,821 @@
-// 월별 채혈자 명단 관리
-import { loadScript } from "./lib.js";
-import { autoMap, convertTable, detectLayout, makeConfig, parseOcr, validDate, validMonth } from "./roster-parse.js";
-import { createRosterImage } from "./roster-image.js";
+// 담당층 — 층별 담당자 보기, 근무표 시트 편집, 엑셀/CSV/JSON 불러오기·내보내기, 원본 사진
+import { loadScript } from "./lib.js?v=20261229b";
+import { createRosterImage } from "./roster-image.js?v=20261229b";
+import * as M from "./roster-model.js?v=20261229b";
 
 const XLSX_URL = "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js";
-const OCR_URL = "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
-const PREVIEW_KEY = "wardBloodDraws.roster.preview.v1";
-const FALLBACK_KEY = "wardBloodDraws.roster.fallback.v1";
-const LIMITS = { name: 40, date: 10, area: 100, note: 200 };
-const LABELS = { date: "날짜", name: "이름", area: "담당 층/병동", shift: "근무", note: "근무/비고" };
+const WD = ["일", "월", "화", "수", "목", "금", "토"];
+const GROUP_NAME = { g1: "1조", g2: "2조", g3: "3조" };
+const MY_NAME_KEY = "wardBloodDraws.roster.myName";
 
-function readLocal(key) {
-  try {
-    const v = JSON.parse(localStorage.getItem(key) || "{}");
-    return v && typeof v === "object" ? v : {};
-  } catch (e) { return {}; }
-}
-function deniedError(e) {
+function denied(e) {
   return /permission[_ -]?denied/i.test(String(e?.code || "") + " " + String(e?.message || ""));
 }
-export function cleanRosterEntry(e) {
-  const out = {};
-  ["name", "date", "area", "note"].forEach((k) => {
-    const v = String(e?.[k] ?? "").trim();
-    if (v) out[k] = v;
-  });
-  out.updatedAt = typeof e?.updatedAt === "number" ? e.updatedAt : Date.now();
-  return out;
+function lsGet(key) {
+  try { const v = JSON.parse(localStorage.getItem(key) || "null"); return v && typeof v === "object" ? v : null; } catch (e) { return null; }
 }
-let seq = 0;
-function newId() {
-  seq = (seq + 1) % 1000000;
-  return "e" + Date.now() + "_" + String(seq).padStart(6, "0") + "_" + Math.random().toString(36).slice(2, 6);
+function lsSet(key, v) {
+  try { if (v) localStorage.setItem(key, JSON.stringify(v)); else localStorage.removeItem(key); return true; } catch (e) { return false; }
 }
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+function fmtDate(d, kstWeekday) { return d.slice(5).replace("-", "/") + " (" + kstWeekday(d) + ")"; }
 
 export function createRoster(ctx) {
-  const { $, esc, toast, confirmDialog, kstWeekday, shiftMonth, csvCell } = ctx;
+  const { $, esc, toast, confirmDialog, kstWeekday } = ctx;
   const R = {
-    month: ctx.getToday().slice(0, 7),
-    view: "date",
-    status: "loading",
-    remote: {},
-    preview: readLocal(PREVIEW_KEY),
-    fallback: readLocal(FALLBACK_KEY),
-    editing: null,
+    initialized: false,
+    date: ctx.getToday(),
+    followToday: true,
+    mode: "floor", // floor | group
+    panel: "view", // view | sheet | settings
+    myName: (() => { try { return localStorage.getItem(MY_NAME_KEY) || ""; } catch (e) { return ""; } })(),
+    status: "loading", reason: "",
+    remote: {}, // month -> normalized sheet
+    unsub: null, gen: 0,
+    dayEdit: null, // date
     imp: null,
-    busy: false,
-    unsub: null,
-    generation: 0,
-    localReason: "",
   };
 
   const view = $("viewRoster");
-  view.innerHTML = 
-    '<div class="roster-month">' +
-      '<div class="period-nav">' +
-        '<button id="rosterPrev" class="icon-btn" type="button" aria-label="이전 달">‹</button>' +
-        '<input id="rosterMonth" type="month" aria-label="명단 월 선택">' +
-        '<button id="rosterNext" class="icon-btn" type="button" aria-label="다음 달">›</button>' +
-      '</div>' +
-      '<button id="rosterCurrent" class="btn small" type="button">이번 달</button>' +
+  view.innerHTML =
+    '<div class="rs-datenav">' +
+      '<button id="rsPrev" class="icon-btn" type="button" aria-label="이전 날">‹</button>' +
+      '<label class="rs-datepick"><span id="rsDateLabel"></span><input id="rsDate" type="date" aria-label="날짜 선택"></label>' +
+      '<button id="rsNext" class="icon-btn" type="button" aria-label="다음 날">›</button>' +
+      '<button id="rsToday" class="btn small" type="button">오늘</button>' +
     '</div>' +
     '<div id="rosterNotice" aria-live="polite"></div>' +
-    '<details id="rosterSecondary" class="roster-secondary"><summary>채혈자 목록으로 관리 (선택)</summary>' +
-    '<div class="roster-secondary-body">' +
-    '<div id="rosterToday" class="card roster-today hidden"></div>' +
-    '<div class="card">' +
-      '<div class="roster-uploads">' +
-        '<button id="rosterExcelBtn" class="btn" type="button">엑셀 · CSV 업로드</button>' +
-        '<button id="rosterPhotoBtn" class="btn" type="button">자동 인식(베타)</button>' +
-      '</div>' +
-      '<input id="rosterExcel" type="file" accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" hidden>' +
-      '<input id="rosterPhoto" type="file" accept="image/*" hidden>' +
-      '<p class="roster-help">목록은 직접 입력하거나 엑셀에서 불러올 수 있습니다. 색상과 표가 복잡한 근무표는 위의 이미지로 올리는 것을 권장합니다. 환자 정보는 입력하지 마세요.</p>' +
-      '<button id="rosterAdd" class="btn primary block" type="button">+ 채혈자 직접 추가</button>' +
+    '<div class="segment rs-tabs" id="rsPanelSwitch" role="tablist">' +
+      '<button class="seg active" type="button" data-panel="view">층별 담당자</button>' +
+      '<button class="seg" type="button" data-panel="sheet">시트 편집</button>' +
+      '<button class="seg" type="button" data-panel="settings">설정</button>' +
     '</div>' +
-    '<div class="roster-list-head">' +
-      '<div class="segment" id="rosterViewSwitch">' +
-        '<button class="seg active" type="button" data-rview="date">날짜별</button>' +
-        '<button class="seg" type="button" data-rview="staff">채혈자별</button>' +
+    '<div id="rsViewPanel">' +
+      '<div class="rs-tools">' +
+        '<div class="segment" id="rsModeSwitch">' +
+          '<button class="seg active" type="button" data-mode="floor">층별</button>' +
+          '<button class="seg" type="button" data-mode="group">조별</button>' +
+        '</div>' +
+        '<div class="rs-myname"><input id="rsMyName" type="text" maxlength="20" placeholder="내 이름" aria-label="내 이름" autocomplete="off"><button id="rsMyClear" class="icon-btn small-x hidden" type="button" aria-label="내 이름 지우기">✕</button></div>' +
       '</div>' +
-      '<span id="rosterCount" class="roster-count"></span>' +
+      '<div id="rsMine"></div>' +
+      '<div id="rsMain"></div>' +
     '</div>' +
-    '<div id="rosterList"></div>' +
-    '<div class="action-row roster-bottom">' +
-      '<button id="rosterClear" class="btn danger" type="button">이달 명단 모두 삭제</button>' +
-      '<button id="rosterCsv" class="btn" type="button">명단 CSV 다운로드</button>' +
-    '</div></div></details>';
+    '<div id="rsSheetPanel" class="hidden">' +
+      '<div class="roster-month">' +
+        '<div class="period-nav">' +
+          '<button id="rsMonthPrev" class="icon-btn" type="button" aria-label="이전 달">‹</button>' +
+          '<input id="rsMonth" type="month" aria-label="근무표 월 선택">' +
+          '<button id="rsMonthNext" class="icon-btn" type="button" aria-label="다음 달">›</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="rs-sheet-actions">' +
+        '<button class="btn small" type="button" data-rs="template">엑셀 양식 다운로드</button>' +
+        '<button class="btn small" type="button" data-rs="import">엑셀 · CSV · JSON 불러오기</button>' +
+        '<button class="btn small" type="button" data-rs="exportXlsx">엑셀로 내보내기</button>' +
+        '<button class="btn small" type="button" data-rs="exportCsv">CSV 내보내기</button>' +
+      '</div>' +
+      '<input id="rsImportFile" type="file" accept=".xlsx,.xls,.csv,.json,application/json" hidden>' +
+      '<p class="roster-help">칸을 눌러 이름을 바로 고칠 수 있어요. 날짜를 누르면 하루 단위로 편집합니다. 근무표 사진은 아래 <b>원본 근무표 사진</b>에 보관되고, 사진 속 이름은 자동으로 정확히 읽기 어려워 엑셀 양식이나 직접 입력으로 시트에 옮겨 주세요.</p>' +
+      '<datalist id="rsNames"></datalist>' +
+      '<div id="rsGrid" class="rs-grid-wrap"></div>' +
+      '<div class="action-row roster-bottom"><button class="btn danger" type="button" data-rs="clearMonth">이달 시트 비우기</button></div>' +
+    '</div>' +
+    '<div id="rsSettingsPanel" class="hidden"><div id="rsSettings"></div></div>' +
+    '<details id="rsOriginal" class="roster-secondary rs-original"><summary>원본 근무표 사진 <small id="rsOriginalMonth"></small></summary>' +
+      '<div class="roster-secondary-body"><div id="rosterNoticeAnchor"></div></div>' +
+    '</details>';
 
   const host = document.createElement("div");
   host.innerHTML =
-    '<div id="rosterBackdrop" class="backdrop hidden"></div>' +
-    '<div id="rosterSheet" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="rosterSheetTitle">' +
+    '<div id="rsDayBackdrop" class="backdrop hidden"></div>' +
+    '<div id="rsDaySheet" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="rsDayTitle">' +
       '<div class="sheet-handle" aria-hidden="true"></div>' +
-      '<div class="sheet-head"><h2 id="rosterSheetTitle" class="sheet-title">채혈자 추가</h2><button id="rosterClose" class="icon-btn" type="button" aria-label="닫기">✕</button></div>' +
-      '<div class="sheet-body">' +
-        '<div class="field"><label class="field-label" for="rfName">이름 <span class="required">*</span></label><input class="r-input" id="rfName" maxlength="40" autocomplete="off" placeholder="채혈자 이름"></div>' +
-        '<div class="field"><div class="r-label-row"><label class="field-label" for="rfDate">날짜 (선택)</label><button id="rfNoDate" class="r-link" type="button">날짜 없이 등록</button></div><input class="r-input" id="rfDate" type="date"></div>' +
-        '<div class="field"><label class="field-label" for="rfArea">담당 층/병동 (선택)</label><input class="r-input" id="rfArea" maxlength="100" autocomplete="off" placeholder="예: 15~16층, 151병동"></div>' +
-        '<div class="field"><label class="field-label" for="rfNote">근무/비고 (선택)</label><textarea id="rfNote" rows="2" maxlength="200" placeholder="예: 오전, 오후, 당직"></textarea></div>' +
-        '<div id="rfError" class="r-error" role="alert"></div>' +
-      '</div>' +
-      '<div class="sheet-foot"><button id="rosterDelete" class="btn danger" type="button">삭제</button><button id="rosterSave" class="btn primary" type="button">저장</button></div>' +
+      '<div class="sheet-head"><h2 id="rsDayTitle" class="sheet-title">하루 편집</h2><button id="rsDayClose" class="icon-btn" type="button" aria-label="닫기">✕</button></div>' +
+      '<div class="sheet-body" id="rsDayBody"></div>' +
+      '<div class="sheet-foot"><button id="rsDayPrevBtn" class="btn ghost" type="button">이전 날 복사</button><button id="rsDayDone" class="btn primary" type="button">완료</button></div>' +
     '</div>' +
-
-    '<div id="importBackdrop" class="backdrop hidden"></div>' +
-    '<div id="importSheet" class="sheet import-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="importTitle">' +
+    '<div id="rsImpBackdrop" class="backdrop hidden"></div>' +
+    '<div id="rsImpSheet" class="sheet import-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="rsImpTitle">' +
       '<div class="sheet-handle" aria-hidden="true"></div>' +
-      '<div class="sheet-head"><h2 id="importTitle" class="sheet-title">명단 불러오기</h2><button id="importClose" class="icon-btn" type="button" aria-label="닫기">✕</button></div>' +
-      '<div class="sheet-body" id="importBody"></div>' +
-      '<div class="sheet-foot"><button id="importCancel" class="btn ghost" type="button">취소</button><button id="importSave" class="btn primary" type="button">저장</button></div>' +
+      '<div class="sheet-head"><h2 id="rsImpTitle" class="sheet-title">근무표 불러오기</h2><button id="rsImpClose" class="icon-btn" type="button" aria-label="닫기">✕</button></div>' +
+      '<div class="sheet-body" id="rsImpBody"></div>' +
+      '<div class="sheet-foot"><button id="rsImpCancel" class="btn ghost" type="button">취소</button><button id="rsImpSave" class="btn primary" type="button">저장 (이 달 교체)</button></div>' +
     '</div>';
-  while (host.firstChild) document.getElementById("confirmBackdrop").before(host.firstChild);
+  while (host.firstChild) $("confirmBackdrop").before(host.firstChild);
 
-  /* ---------- 저장소 ---------- */
-  function objMonth(month, status = R.status) {
-    let v;
-    if (status === "preview") v = R.preview[month];
-    else if (status === "local") v = R.fallback[month];
-    else v = R.remote[month];
-    return v && typeof v === "object" ? v : {};
+  /* ---------------- 저장소 ---------------- */
+  const localPrefix = () => (ctx.getMode() === "preview" ? "wardBloodDraws.rosterSheet.preview." : "wardBloodDraws.rosterSheet.fallback.");
+  const isLocal = () => ctx.getMode() === "preview" || R.status === "local" || R.status === "loading";
+  function getLocal(month) {
+    const v = lsGet(localPrefix() + month);
+    return v ? M.normalizeSheet(v) : null;
   }
-  function listFrom(obj) {
-    return Object.entries(obj || {})
-      .filter(([, e]) => e && typeof e === "object" && typeof e.name === "string")
-      .map(([id, e]) => ({ ...e, id }))
-      .sort((a, b) => {
-        if (!a.date && b.date) return 1;
-        if (a.date && !b.date) return -1;
-        if ((a.date || "") !== (b.date || "")) return (a.date || "") < (b.date || "") ? -1 : 1;
-        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-      });
-  }
-  const entries = (month = R.month) => listFrom(objMonth(month));
-
-  function writeLocal(kind, month, obj) {
-    const copy = { ...R[kind] };
-    if (obj && Object.keys(obj).length) copy[month] = obj;
-    else delete copy[month];
+  function localMonths() {
+    const out = [];
     try {
-      localStorage.setItem(kind === "preview" ? PREVIEW_KEY : FALLBACK_KEY, JSON.stringify(copy));
-      R[kind] = copy;
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(localPrefix())) out.push(k.slice(localPrefix().length));
+      }
+    } catch (e) {}
+    return out.filter(M.validMonth);
+  }
+  function getSheet(month) {
+    if (!M.validMonth(month)) return M.normalizeSheet(null);
+    if (isLocal()) return getLocal(month) || M.normalizeSheet(null);
+    return R.remote[month] || M.normalizeSheet(null);
+  }
+  function sheetForDate(date) { return getSheet(M.sheetMonthOf(date)); }
+  const currentMonth = () => M.sheetMonthOf(R.date);
+
+  function unsubscribe() {
+    R.gen++;
+    if (R.unsub) { try { R.unsub(); } catch (e) {} }
+    R.unsub = null;
+  }
+  function connect() {
+    unsubscribe();
+    if (ctx.getMode() === "preview") { R.status = "preview"; renderAll(); return; }
+    const fb = ctx.getFb();
+    if (!fb) { R.status = "local"; R.reason = "offline"; renderAll(); return; }
+    const gen = R.gen;
+    R.status = "loading";
+    try {
+      const unsub = fb.onValue(
+        fb.ref(fb.db, "rosterSheet"),
+        (snap) => {
+          if (gen !== R.gen) return;
+          const v = snap.val() || {};
+          const next = {};
+          Object.entries(v).forEach(([m, s]) => { if (M.validMonth(m)) next[m] = M.normalizeSheet(s); });
+          R.remote = next;
+          R.status = "live"; R.reason = "";
+          renderAll();
+        },
+        (err) => {
+          if (gen !== R.gen) return;
+          R.unsub = null;
+          R.status = "local"; R.reason = denied(err) ? "denied" : "offline";
+          renderAll();
+        }
+      );
+      if (gen === R.gen && R.status !== "local") R.unsub = unsub;
+    } catch (e) {
+      R.status = "local"; R.reason = denied(e) ? "denied" : "offline";
+    }
+    renderAll();
+  }
+
+  // 한 달 시트 저장. mutate(sheet) 가 시트를 수정한다.
+  async function saveSheet(month, mutate, { slots = false } = {}) {
+    const base = getSheet(month);
+    const sheet = { days: JSON.parse(JSON.stringify(base.days)), slots: base.slots ? { ...base.slots } : null, fallback: base.fallback, updatedAt: base.updatedAt };
+    mutate(sheet);
+    if (isLocal()) {
+      const empty = !Object.keys(sheet.days).length && !sheet.slots && sheet.fallback !== false;
+      const ok = lsSet(localPrefix() + month, empty ? null : M.toFirebase(sheet));
+      if (!ok) { toast("이 기기에 저장하지 못했습니다."); return false; }
+      renderAll();
+      return true;
+    }
+    const fb = ctx.getFb();
+    try {
+      const data = M.toFirebase(sheet, { includeSlots: true });
+      if (!sheet.slots) delete data.slots;
+      const hasContent = data.days || data.slots || data.fallback === false;
+      if (!hasContent) await fb.remove(fb.ref(fb.db, "rosterSheet/" + month));
+      else await fb.set(fb.ref(fb.db, "rosterSheet/" + month), data);
       return true;
     } catch (e) {
-      toast("이 기기에 저장하지 못했습니다. 저장 공간을 확인해 주세요.");
+      console.error("rosterSheet write error", e);
+      toast(denied(e) ? "저장 권한이 없어 공유 저장소에 저장하지 못했습니다." : "저장에 실패했습니다. 연결 상태를 확인해 주세요.");
       return false;
     }
   }
 
-  function applyOp(base, op) {
-    const next = {};
-    Object.entries(base || {}).forEach(([id, e]) => {
-      if (e && typeof e === "object") next[id] = cleanRosterEntry(e);
+  async function setCell(date, slot, value) {
+    const month = M.sheetMonthOf(date);
+    const name = M.cleanName(value);
+    const cur = (getSheet(month).days[date] || {})[slot] || "";
+    if (cur === name) return true;
+    return saveSheet(month, (s) => {
+      const day = { ...(s.days[date] || {}) };
+      if (name) day[slot] = name; else delete day[slot];
+      if (Object.keys(day).length) s.days[date] = day; else delete s.days[date];
     });
-    if (op.type === "put") next[op.id] = op.entry;
-    else if (op.type === "delete") delete next[op.id];
-    else if (op.type === "clear") return {};
-    else if (op.type === "replace") return { ...op.items };
-    else if (op.type === "append") Object.assign(next, op.items);
-    return next;
   }
 
-  function setLocal(reason) {
-    R.status = "local";
-    R.localReason = reason;
-  }
-
-  async function mutate(month, op) {
-    if (R.busy) { toast("저장 중입니다. 잠시 기다려 주세요."); return false; }
-    if (R.status === "loading") { toast("명단을 불러오는 중입니다. 잠시 후 다시 시도해 주세요."); return false; }
-    R.busy = true;
-    try {
-      if (R.status === "preview") {
-        const ok = writeLocal("preview", month, applyOp(objMonth(month), op));
-        if (ok) toast("이 기기에 저장했습니다.");
-        return ok;
-      }
-      if (R.status === "local") {
-        const ok = writeLocal("fallback", month, applyOp(objMonth(month), op));
-        if (ok) toast(R.localReason === "denied" ? "공유 저장 권한이 없어 이 기기에만 저장했습니다." : "이 기기에만 저장했습니다.");
-        return ok;
-      }
-      const fb = ctx.getFb();
-      try {
-        const monthRef = fb.ref(fb.db, "roster/" + month);
-        if (op.type === "put") await fb.set(fb.ref(fb.db, "roster/" + month + "/" + op.id), op.entry);
-        else if (op.type === "delete") await fb.remove(fb.ref(fb.db, "roster/" + month + "/" + op.id));
-        else if (op.type === "clear") await fb.remove(monthRef);
-        else if (op.type === "replace") await fb.set(monthRef, Object.keys(op.items).length ? op.items : null);
-        else if (op.type === "append") await fb.update(monthRef, op.items);
-        R.remote = { ...R.remote, [month]: applyOp(R.remote[month], op) };
-        if (!Object.keys(R.remote[month]).length) delete R.remote[month];
-        toast("명단을 저장했습니다.");
-        return true;
-      } catch (e) {
-        if (deniedError(e)) {
-          const base = { ...(R.remote[month] || {}), ...(R.fallback[month] || {}) };
-          const ok = writeLocal("fallback", month, applyOp(base, op));
-          setLocal("denied");
-          if (ok) toast("공유 저장 권한이 없어 이 기기에만 저장했습니다.");
-          return ok;
-        }
-        toast("명단 저장에 실패했습니다. 연결 상태를 확인해 주세요.");
-        return false;
-      }
-    } finally {
-      R.busy = false;
-      render();
-    }
-  }
-
-  function connect() {
-    const generation = ++R.generation;
-    if (R.unsub) {
-      try { R.unsub(); } catch (e) {}
-      R.unsub = null;
-    }
-    if (ctx.getMode() === "preview") {
-      R.status = "preview";
-      R.preview = readLocal(PREVIEW_KEY);
-      render();
-      return;
-    }
-    const fb = ctx.getFb();
-    if (!fb) {
-      setLocal("offline");
-      render();
-      return;
-    }
-    try {
-      const unsub = fb.onValue(
-        fb.ref(fb.db, "roster"),
-        (snap) => {
-          if (generation !== R.generation) return;
-          R.remote = snap.val() || {};
-          R.status = "live";
-          R.localReason = "";
-          render();
-        },
-        (err) => {
-          if (generation !== R.generation) return;
-          R.unsub = null;
-          setLocal(deniedError(err) ? "denied" : "offline");
-          render();
-        }
-      );
-      if (generation === R.generation) R.unsub = unsub;
-    } catch (e) {
-      setLocal(deniedError(e) ? "denied" : "offline");
-      render();
-    }
-  }
-
-  /* ---------- 렌더링 ---------- */
-  function dateLabel(d) {
-    if (!d) return "날짜 미지정";
-    if (!validDate(d)) return d;
-    return Number(d.slice(5, 7)) + "월 " + Number(d.slice(8, 10)) + "일 (" + kstWeekday(d) + ")";
-  }
-  function detail(e) {
-    return [e.area, e.note].filter(Boolean).join(" · ");
-  }
-  function todayEntries() {
-    const t = ctx.getToday();
-    return entries(t.slice(0, 7)).filter((e) => !e.date || e.date === t);
-  }
-  function entryRow(e, showDate = false) {
-    const sub = [showDate ? dateLabel(e.date) : "", detail(e)].filter(Boolean).join(" · ");
-    return '<button type="button" class="roster-row" data-roster-id="' + esc(e.id) + '">' +
-      '<span class="roster-name">' + esc(e.name) + '</span>' +
-      '<span class="roster-detail">' + esc(sub || "담당 미지정") + '</span>' +
-      '<span class="roster-edit" aria-hidden="true">수정</span></button>';
-  }
-
-  function render() {
-    const month = R.month;
-    const today = ctx.getToday();
-    $("rosterMonth").value = month;
-    $("rosterCurrent").classList.toggle("hidden", month === today.slice(0, 7));
-
+  /* ---------------- 렌더링 ---------------- */
+  function renderNotice() {
     let notice = "";
-    if (R.status === "preview") {
-      notice = '<div class="preview-note">미리보기 모드: 명단은 이 기기에만 저장됩니다.</div>';
-    } else if (R.status === "local") {
-      const msg = R.localReason === "denied"
-        ? "명단 공유가 아직 활성화되지 않았습니다. Firebase 데이터베이스 규칙을 업데이트해야 모든 직원과 공유됩니다. 지금은 이 기기에만 저장되며 다른 직원에게는 보이지 않습니다."
-        : "명단 서버에 연결하지 못했습니다. 지금은 이 기기에만 저장되며 다른 직원에게는 보이지 않습니다.";
-      notice = '<div class="preview-note">' + msg + ' <button type="button" class="linklike" data-ract="retry">공유 연결 다시 확인</button></div>';
-    } else if (R.status === "loading") {
-      notice = '<div class="roster-info">명단을 불러오는 중입니다…</div>';
-    } else if (R.status === "live" && listFrom(R.fallback[month]).length) {
-      const n = listFrom(R.fallback[month]).length;
-      notice = '<div class="preview-note">이 기기에만 저장된 ' + esc(month) + ' 명단이 ' + n + '건 있습니다. 모든 직원이 보려면 공유 명단으로 옮겨 주세요.' +
-        '<div class="notice-actions"><button type="button" class="btn small primary" data-ract="migrate">공유 명단으로 옮기기</button>' +
-        '<button type="button" class="btn small" data-ract="discard">기기 명단 삭제</button></div></div>';
+    if (R.status === "preview") notice = '<div class="preview-note">미리보기 모드: 근무표 시트는 이 기기에만 저장됩니다.</div>';
+    else if (R.status === "local") {
+      const msg = R.reason === "denied"
+        ? "근무표 시트 공유가 아직 활성화되지 않았습니다. Firebase 데이터베이스 규칙을 업데이트하면 모든 직원과 공유됩니다. 지금은 이 기기에만 저장되며 다른 직원에게는 보이지 않습니다."
+        : "근무표 시트 서버에 연결하지 못했습니다. 지금은 이 기기에만 저장됩니다.";
+      notice = '<div class="preview-note">' + msg + ' <button type="button" class="linklike" data-rs="retry">공유 연결 다시 확인</button></div>';
+    } else if (R.status === "live") {
+      const locals = localMonths().filter((m) => lsGet("wardBloodDraws.rosterSheet.fallback." + m));
+      if (locals.length) {
+        notice = '<div class="preview-note">이 기기에만 저장된 근무표 시트가 있습니다 (' + esc(locals.join(", ")) + ').' +
+          '<div class="notice-actions"><button type="button" class="btn small primary" data-rs="migrate">공유 시트로 옮기기</button>' +
+          '<button type="button" class="btn small" data-rs="discard">기기 시트 삭제</button></div></div>';
+      }
     }
-    images?.setMonth(month);
-    // 동일한 저장 상태 안내는 상단에서 한 번만 표시
-    if (R.status === "preview" || R.status === "local") notice = "";
-    $("rosterNotice").innerHTML = notice;
+    if ($("rosterNotice").dataset.html !== notice) { $("rosterNotice").innerHTML = notice; $("rosterNotice").dataset.html = notice; }
+  }
 
-    const showToday = month === today.slice(0, 7);
-    $("rosterToday").classList.toggle("hidden", !showToday);
-    if (showToday) {
-      const t = todayEntries();
-      $("rosterToday").innerHTML = '<h2 class="card-title">오늘 담당 <small>' + esc(dateLabel(today)) + '</small></h2>' +
-        (t.length ? '<div class="today-people">' + t.map((e) =>
-          '<span class="today-person"><b>' + esc(e.name) + '</b>' + (detail(e) ? '<span>' + esc(detail(e)) + '</span>' : "") + '</span>'
-        ).join("") + '</div>' : '<div class="roster-muted">오늘 등록된 담당자가 없습니다.</div>');
-    }
+  function badge(g) { return '<span class="rs-badge ' + g + '">' + GROUP_NAME[g] + '</span>'; }
 
-    const list = entries(month);
-    const names = [...new Set(list.map((e) => e.name))];
-    $("rosterCount").textContent = "채혈자 " + names.length + "명 · " + list.length + "건";
-    document.querySelectorAll("#rosterViewSwitch [data-rview]").forEach((b) => b.classList.toggle("active", b.dataset.rview === R.view));
+  function renderDateNav() {
+    $("rsDateLabel").textContent = R.date + " (" + kstWeekday(R.date) + ")" + (R.date === ctx.getToday() ? " · 오늘" : "");
+    if ($("rsDate").value !== R.date) $("rsDate").value = R.date;
+  }
+
+  function renderView() {
+    const date = R.date;
+    const sheet = sheetForDate(date);
+    const sunday = M.weekdayIdx(date) === 0;
+    const day = sheet.days[date] || {};
+    const hasDay = Object.keys(day).length > 0;
+    const mine = R.myName.trim();
+    $("rsMyName").value = document.activeElement === $("rsMyName") ? $("rsMyName").value : mine;
+    $("rsMyClear").classList.toggle("hidden", !mine);
+    document.querySelectorAll("#rsModeSwitch .seg").forEach((b) => b.classList.toggle("active", b.dataset.mode === R.mode));
 
     let html = "";
-    if (!list.length) {
-      html = '<div class="empty-msg">' + (R.status === "loading" ? "불러오는 중입니다…" : "이 달에 등록된 명단이 없습니다.<br>파일을 올리거나 직접 추가해 주세요.") + '</div>';
-    } else if (R.view === "date") {
-      const groups = new Map();
-      list.forEach((e) => {
-        const k = e.date || "";
-        if (!groups.has(k)) groups.set(k, []);
-        groups.get(k).push(e);
-      });
-      groups.forEach((items, d) => {
-        html += '<div class="group roster-group' + (d === today ? " is-today" : "") + '"><div class="group-head"><span>' +
-          esc(dateLabel(d)) + (d === today ? " · 오늘" : "") + '</span><span class="gcount">' + items.length + '명</span></div>' +
-          '<div class="roster-card">' + items.map((e) => entryRow(e)).join("") + '</div></div>';
-      });
+    if (sunday) {
+      html = '<div class="card rs-empty">일요일은 근무표에 없습니다. 다른 날짜를 선택해 주세요.</div>';
+    } else if (!hasDay) {
+      html = '<div class="card rs-empty">' + esc(fmtDate(date, kstWeekday)) + ' 근무표가 아직 없습니다.<br><button type="button" class="btn small" data-rs="gotoSheet">시트 편집에서 입력하기</button></div>';
+    } else if (R.mode === "floor") {
+      html = floorHTML(sheet, date, mine);
     } else {
-      names.sort((a, b) => a.localeCompare(b, "ko"));
-      html = '<div class="roster-card">' + names.map((name) => {
-        const items = list.filter((e) => e.name === name);
-        const areas = [...new Set(items.map((e) => e.area).filter(Boolean))];
-        return '<details class="staff-item"><summary><span class="roster-name">' + esc(name) + '</span>' +
-          '<span class="roster-detail">' + esc(areas.join(", ") || "담당 미지정") + '</span>' +
-          '<span class="staff-count">' + items.length + '건</span></summary>' +
-          '<div class="staff-details">' + items.map((e) => entryRow(e, true)).join("") + '</div></details>';
-      }).join("") + '</div>';
+      html = groupHTML(sheet, date, mine);
     }
-    // 실시간 갱신 때 펼쳐 둔 채혈자 목록 유지
-    const opened = new Set([...view.querySelectorAll(".staff-item[open] > summary .roster-name")].map((n) => n.textContent));
-    $("rosterList").innerHTML = html;
-    view.querySelectorAll(".staff-item").forEach((d) => {
-      if (opened.has(d.querySelector("summary .roster-name").textContent)) d.open = true;
+    if ($("rsMain").dataset.html !== html) { $("rsMain").innerHTML = html; $("rsMain").dataset.html = html; }
+
+    let mineHtml = "";
+    if (mine && !sunday) {
+      mineHtml = mineHTML(mine);
+    }
+    if ($("rsMine").dataset.html !== mineHtml) { $("rsMine").innerHTML = mineHtml; $("rsMine").dataset.html = mineHtml; }
+  }
+
+  function floorRows(sheet, date) {
+    const ta = M.targetAssignments(sheet, date);
+    const slots = M.slotsOf(sheet);
+    const assigned = new Set();
+    M.SLOT_KEYS.forEach((k) => M.parseTargets(slots[k]).forEach((t) => assigned.add(t)));
+    const targets = [...M.WARDS, ...M.EXTRA_TARGETS];
+    const rows = targets.map((w) => ({ w, list: ta[w] || [], mapped: assigned.has(w) }));
+    rows.sort((a, b) => {
+      const fa = Number(M.floorOf(a.w)), fb = Number(M.floorOf(b.w));
+      if (fa !== fb) return fb - fa;
+      const order = (x) => (x.w === "분만실" ? 99 : Number(x.w.slice(M.floorOf(x.w).length)));
+      return order(a) - order(b);
     });
-    renderWardHint();
+    return rows;
   }
 
-  function renderWardHint() {
-    const el = $("wardRosterHint");
-    if (!el) return;
-    const ward = ctx.getEditingWard();
-    if (!ward) { el.classList.add("hidden"); return; }
-    const list = todayEntries();
-    if (!list.length) { el.classList.add("hidden"); el.textContent = ""; return; }
-    const match = (e) => {
-      const nums = String(e.area || "").match(/\d+/g) || [];
-      return nums.includes(ward) && !/층/.test(e.area || "") || String(e.area || "").split(/[\s,/]+/).includes(ward + "병동");
-    };
-    const sorted = [...list.filter(match), ...list.filter((e) => !match(e))];
-    const shown = sorted.slice(0, 8).map((e) => e.name + (e.area ? " (" + e.area + ")" : ""));
-    el.textContent = "오늘 채혈자: " + shown.join(", ") + (sorted.length > 8 ? " 외 " + (sorted.length - 8) + "건" : "");
-    el.classList.remove("hidden");
+  function nameHTML(list, mine) {
+    if (!list.length) return '<span class="rs-none">미지정</span>';
+    return list.map((x) => '<span class="rs-person' + (mine && M.nameMatches(x.name, mine) ? " mine" : "") + '">' + esc(x.name) + "</span>").join('<span class="rs-sep">·</span>');
   }
 
-  /* ---------- 직접 입력 ---------- */
-  function openPanel(sheet, backdrop) {
-    $(sheet).classList.remove("hidden");
-    $(backdrop).classList.remove("hidden");
+  function floorHTML(sheet, date, mine) {
+    const rows = floorRows(sheet, date);
+    let lastFloor = "";
+    const body = rows.map((r) => {
+      const f = M.floorOf(r.w);
+      const floorCell = f !== lastFloor ? '<div class="rs-floor">' + f + '층</div>' : '<div class="rs-floor"></div>';
+      lastFloor = f;
+      const hit = mine && r.list.some((x) => M.nameMatches(x.name, mine));
+      const groups = [...new Set(r.list.map((x) => x.group))];
+      return '<div class="rs-frow' + (hit ? " hit" : "") + (f !== rows[0] && floorCell.includes("층") ? " newfloor" : "") + '">' + floorCell +
+        '<div class="rs-ward">' + (r.w === "분만실" ? "분만실" : esc(r.w)) + '</div>' +
+        '<div class="rs-who">' + (r.mapped ? nameHTML(r.list, mine) : '<span class="rs-none">미지정</span>') + '</div>' +
+        '<div class="rs-grp">' + groups.map(badge).join("") + '</div></div>';
+    }).join("");
+    return '<div class="card rs-floor-card"><div class="rs-fhead"><span>층</span><span>병동</span><span>담당자</span><span>조</span></div>' + body + '</div>' +
+      (sheet.fallback === false ? "" : '<p class="roster-help">오른쪽 칸이 비어 있는 날은 같은 줄 왼쪽 사람이 오른쪽 칸의 층까지 담당하는 것으로 표시합니다. (설정에서 변경 가능)</p>');
+  }
+
+  function groupHTML(sheet, date, mine) {
+    const a = M.dayAssignments(sheet, date);
+    const cells = sheet.days[date] || {};
+    return M.GROUPS.map((g) => {
+      const rows = M.ROWS.map((r) => ["L", "R"].map((s) => {
+        const k = g + r + s;
+        const x = a[k];
+        const label = M.targetsLabel(x.targets.join(","));
+        if (!label && !cells[k]) return "";
+        const hit = mine && M.nameMatches(x.name, mine);
+        const carried = x.via && x.via !== k;
+        return '<div class="rs-grow' + (hit ? " hit" : "") + '"><div class="rs-slot">' + r[1] + (s === "L" ? " 왼쪽" : " 오른쪽") + '</div>' +
+          '<div class="rs-slotfloors">' + esc(label || "—") + '</div>' +
+          '<div class="rs-who">' + (x.name ? '<span class="rs-person' + (hit ? " mine" : "") + '">' + esc(x.name) + "</span>" + (carried ? '<small class="rs-carried">왼쪽과 동일</small>' : "") : '<span class="rs-none">미지정</span>') + '</div></div>';
+      }).join("")).join("");
+      return '<div class="card rs-group-card"><div class="rs-ghead">' + badge(g) + '</div>' + rows + '</div>';
+    }).join("");
+  }
+
+  function mineHTML(mine) {
+    const month = currentMonth();
+    const sheet = getSheet(month);
+    const dates = M.sheetDates(month);
+    const today = sheet.days[R.date] ? floorRows(sheet, R.date).filter((r) => r.list.some((x) => M.nameMatches(x.name, mine))) : [];
+    const days = dates.filter((d) => {
+      const cells = sheet.days[d];
+      if (!cells) return false;
+      const a = M.dayAssignments(sheet, d);
+      return M.SLOT_KEYS.some((k) => M.nameMatches(a[k].name, mine) || M.nameMatches(cells[k], mine));
+    });
+    const todayTxt = today.length ? today.map((r) => (r.w === "분만실" ? "분만실" : r.w)).join(", ") : "없음";
+    const daysTxt = days.length ? days.map((d) => '<button type="button" class="rs-daychip' + (d === R.date ? " active" : "") + '" data-goto="' + d + '">' + Number(d.slice(5, 7)) + "/" + Number(d.slice(8)) + "(" + kstWeekday(d) + ")</button>").join("") : "없음";
+    return '<div class="card rs-mine"><div><b>' + esc(mine) + '</b> · ' + esc(fmtDate(R.date, kstWeekday)) + ' 담당: ' + esc(todayTxt) + '</div>' +
+      '<div class="rs-minedays"><span>' + esc(month) + ' 근무일 (' + days.length + '일)</span><div class="rs-chips">' + daysTxt + '</div></div></div>';
+  }
+
+  function renderNames() {
+    const names = M.allNames(getSheet(currentMonth()));
+    $("rsNames").innerHTML = names.map((n) => '<option value="' + esc(n) + '"></option>').join("");
+  }
+
+  function renderSheet() {
+    const month = currentMonth();
+    if ($("rsMonth").value !== month) $("rsMonth").value = month;
+    $("rsOriginalMonth").textContent = month;
+    const sheet = getSheet(month);
+    const dates = M.sheetDates(month);
+    const today = ctx.getToday();
+    const head1 = '<tr><th rowspan="2" class="rs-sticky">날짜</th>' + M.GROUPS.map((g) => '<th colspan="6" class="rs-gh ' + g + '">' + GROUP_NAME[g] + "</th>").join("") + "</tr>";
+    const head2 = "<tr>" + M.SLOT_KEYS.map((k) => '<th class="' + k.slice(0, 2) + '">' + k.slice(3, 4) + k.slice(4) + "</th>").join("") + "</tr>";
+    const body = dates.map((d) => {
+      const cells = sheet.days[d] || {};
+      const sat = M.weekdayIdx(d) === 6;
+      return '<tr class="' + (d === today ? "today " : "") + (sat ? "sat " : "") + (d === R.date ? "sel" : "") + '" data-date="' + d + '">' +
+        '<th class="rs-sticky"><button type="button" class="rs-datebtn" data-day="' + d + '">' + Number(d.slice(5, 7)) + "/" + Number(d.slice(8)) + '<small>' + WD[M.weekdayIdx(d)] + "</small></button></th>" +
+        M.SLOT_KEYS.map((k) => '<td class="' + k.slice(0, 2) + '"><input class="rs-cell" data-date="' + d + '" data-slot="' + k + '" value="' + esc(cells[k] || "") + '" maxlength="20" list="rsNames" autocomplete="off" aria-label="' + d + " " + M.slotLabel(k) + '"></td>').join("") +
+        "</tr>";
+    }).join("");
+    const wrap = $("rsGrid");
+    // 입력 중이면 다시 그리지 않음
+    if (wrap.contains(document.activeElement) && document.activeElement.classList.contains("rs-cell")) { renderNames(); return; }
+    wrap.innerHTML = '<table class="rs-grid"><thead>' + head1 + head2 + "</thead><tbody>" + body + "</tbody></table>";
+    renderNames();
+  }
+
+  function renderSettings() {
+    const month = currentMonth();
+    const sheet = getSheet(month);
+    const slots = M.slotsOf(sheet);
+    const rows = M.GROUPS.map((g) => '<tr class="rs-gh-row"><th colspan="3">' + badge(g) + "</th></tr>" + M.ROWS.map((r) => ["L", "R"].map((s) => {
+      const k = g + r + s;
+      return '<tr><td class="rs-slotname">' + r[1] + (s === "L" ? " 왼쪽" : " 오른쪽") + '</td>' +
+        '<td><input class="rs-slotinput" data-slot="' + k + '" value="' + esc(slots[k] || "") + '" placeholder="예: 161,162" aria-label="' + M.slotLabel(k) + ' 담당 병동"></td>' +
+        '<td class="rs-slotlabel">' + esc(M.targetsLabel(slots[k]) || "—") + "</td></tr>";
+    }).join("")).join("")).join("");
+    const assigned = new Set();
+    M.SLOT_KEYS.forEach((k) => M.parseTargets(slots[k]).forEach((t) => assigned.add(t)));
+    const unmapped = [...M.WARDS, ...M.EXTRA_TARGETS].filter((w) => !assigned.has(w));
+    const html = '<div class="card"><h2 class="card-title">조별 담당 병동 <small>' + esc(month) + '</small></h2>' +
+      '<p class="roster-help">근무표 오른쪽 범례에 따라 각 칸(조-순번-왼쪽/오른쪽)이 맡는 병동을 쉼표로 입력합니다. "16층(1,2)"처럼 적어도 됩니다. 이 달 근무표에만 적용됩니다.</p>' +
+      '<table class="rs-slots"><tbody>' + rows + '</tbody></table>' +
+      '<p class="roster-help">어느 칸에도 없는 병동: ' + (unmapped.length ? esc(unmapped.join(", ")) + " (층별 보기에서 미지정)" : "없음") + '</p>' +
+      '<label class="rs-check"><input id="rsFallback" type="checkbox"' + (sheet.fallback === false ? "" : " checked") + '> 오른쪽 칸이 비어 있으면 왼쪽 사람이 오른쪽 칸 병동까지 담당</label>' +
+      '<div class="action-row"><button class="btn" type="button" data-rs="resetSlots">기본 범례로 되돌리기</button><button class="btn primary" type="button" data-rs="saveSlots">설정 저장</button></div></div>';
+    const box = $("rsSettings");
+    if (box.contains(document.activeElement)) return;
+    if (box.dataset.html !== html) { box.innerHTML = html; box.dataset.html = html; }
+  }
+
+  function renderPanels() {
+    document.querySelectorAll("#rsPanelSwitch .seg").forEach((b) => b.classList.toggle("active", b.dataset.panel === R.panel));
+    $("rsViewPanel").classList.toggle("hidden", R.panel !== "view");
+    $("rsSheetPanel").classList.toggle("hidden", R.panel !== "sheet");
+    $("rsSettingsPanel").classList.toggle("hidden", R.panel !== "settings");
+  }
+
+  function renderAll() {
+    renderDateNav();
+    renderNotice();
+    renderPanels();
+    renderView();
+    if (R.panel === "sheet") renderSheet();
+    if (R.panel === "settings") renderSettings();
+    if (R.dayEdit) renderDayEditor(false);
+    ctx.onRosterChange?.();
+  }
+
+  /* ---------------- 하루 편집 ---------------- */
+  function openDayEditor(date) {
+    R.dayEdit = date;
+    renderDayEditor(true);
+    $("rsDayBackdrop").classList.remove("hidden");
+    $("rsDaySheet").classList.remove("hidden");
     document.body.classList.add("sheet-open");
   }
-  function hidePanel(sheet, backdrop) {
-    $(sheet).classList.add("hidden");
-    $(backdrop).classList.add("hidden");
+  function closeDayEditor() {
+    R.dayEdit = null;
+    $("rsDayBackdrop").classList.add("hidden");
+    $("rsDaySheet").classList.add("hidden");
     document.body.classList.remove("sheet-open");
+    renderSheet();
+  }
+  function renderDayEditor(force) {
+    const date = R.dayEdit;
+    if (!date) return;
+    const body = $("rsDayBody");
+    if (!force && body.contains(document.activeElement)) return;
+    const sheet = sheetForDate(date);
+    const cells = sheet.days[date] || {};
+    const slots = M.slotsOf(sheet);
+    $("rsDayTitle").innerHTML = esc(date) + " <small>" + kstWeekday(date) + "요일</small>";
+    body.innerHTML = M.GROUPS.map((g) => '<div class="rs-daygroup"><div class="rs-ghead">' + badge(g) + "</div>" +
+      M.ROWS.map((r) => '<div class="rs-dayrow">' + ["L", "R"].map((s) => {
+        const k = g + r + s;
+        return '<label class="rs-daycell"><span>' + r[1] + (s === "L" ? " 왼쪽" : " 오른쪽") + ' <small>' + esc(M.targetsLabel(slots[k]) || "담당 없음") + '</small></span>' +
+          '<input class="rs-cell" data-date="' + date + '" data-slot="' + k + '" value="' + esc(cells[k] || "") + '" maxlength="20" list="rsNames" autocomplete="off"></label>';
+      }).join("") + "</div>").join("") + "</div>").join("") +
+      '<div class="action-row"><button type="button" class="btn danger small" id="rsDayClear">이 날 비우기</button></div>';
+    renderNames();
+  }
+  function prevSheetDate(date) {
+    let d = M.addDays(date, -1);
+    for (let i = 0; i < 3 && M.weekdayIdx(d) === 0; i++) d = M.addDays(d, -1);
+    return d;
   }
 
-  function validateEntry(e, month) {
-    const c = cleanRosterEntry(e);
-    if (!c.name) return "이름을 입력해 주세요.";
-    for (const k of Object.keys(LIMITS)) {
-      if (c[k] && c[k].length > LIMITS[k]) return LABELS[k] + "은(는) " + LIMITS[k] + "자 이내로 입력해 주세요.";
+  /* ---------------- 엑셀 ---------------- */
+  async function xlsx() { return loadScript(XLSX_URL, "XLSX"); }
+  const HEADER = ["날짜", "요일", ...M.SLOT_KEYS.map(M.slotLabel)];
+
+  function sheetRows(month, sheet, { blank = false } = {}) {
+    const rows = [HEADER];
+    M.sheetDates(month).forEach((d) => {
+      const cells = blank ? {} : (sheet.days[d] || {});
+      rows.push([d, WD[M.weekdayIdx(d)], ...M.SLOT_KEYS.map((k) => cells[k] || "")]);
+    });
+    return rows;
+  }
+  function slotRows(sheet) {
+    const slots = M.slotsOf(sheet || {});
+    const rows = [["칸", "담당 병동", "층 표기"]];
+    M.SLOT_KEYS.forEach((k) => rows.push([M.slotLabel(k), slots[k] || "", M.targetsLabel(slots[k])]));
+    rows.push([]);
+    rows.push(["오른쪽 칸이 비어 있으면 왼쪽 사람이 담당", sheet && sheet.fallback === false ? "아니오" : "예"]);
+    return rows;
+  }
+  async function downloadWorkbook(month, blank) {
+    const X = await xlsx();
+    const sheet = getSheet(month);
+    const wb = X.utils.book_new();
+    const ws = X.utils.aoa_to_sheet(sheetRows(month, sheet, { blank }));
+    ws["!cols"] = [{ wch: 12 }, { wch: 5 }, ...M.SLOT_KEYS.map(() => ({ wch: 9 }))];
+    X.utils.book_append_sheet(wb, ws, "근무표");
+    X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(slotRows(blank ? null : sheet)), "담당층설정");
+    X.writeFile(wb, (blank ? "근무표_양식_" : "근무표_") + month + ".xlsx");
+  }
+  function downloadCsv(month) {
+    const rows = sheetRows(month, getSheet(month));
+    const csv = "\ufeff" + rows.map((r) => r.map(ctx.csvCell).join(",")).join("\r\n");
+    downloadBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), "근무표_" + month + ".csv");
+  }
+
+  function excelDate(v, X) {
+    if (v instanceof Date) return new Date(v.getTime() + 12 * 3600 * 1000).toISOString().slice(0, 10);
+    if (typeof v === "number" && X?.SSF) {
+      const p = X.SSF.parse_date_code(v);
+      if (p) return p.y + "-" + String(p.m).padStart(2, "0") + "-" + String(p.d).padStart(2, "0");
     }
-    if (c.date && (!validDate(c.date) || c.date.slice(0, 7) !== month)) {
-      return "날짜(" + c.date + ")가 " + month + "의 올바른 날짜가 아닙니다.";
-    }
+    const s = String(v ?? "").trim();
+    let m = /^(\d{4})[-./](\d{1,2})[-./](\d{1,2})/.exec(s);
+    if (m) return m[1] + "-" + m[2].padStart(2, "0") + "-" + m[3].padStart(2, "0");
     return "";
   }
+  function headerSlot(h) {
+    const t = String(h ?? "").replace(/\s+/g, "");
+    let m = /^([123])조-?([123])-?(L|R|왼쪽|오른쪽|좌|우)$/i.exec(t);
+    if (!m) m = /^g([123])r([123])([LR])$/i.exec(t);
+    if (!m) return "";
+    const s = /^(L|왼쪽|좌)$/i.test(m[3]) ? "L" : "R";
+    return "g" + m[1] + "r" + m[2] + s;
+  }
 
-  function openEditor(id = null) {
-    if (R.status === "loading") { toast("명단을 불러오는 중입니다. 잠시 후 다시 시도해 주세요."); return; }
-    const month = R.month;
-    const e = id ? entries(month).find((x) => x.id === id) : null;
-    if (id && !e) return;
-    R.editing = { id, month };
-    const today = ctx.getToday();
-    $("rosterSheetTitle").innerHTML = (id ? "채혈자 수정" : "채혈자 추가") + " <small>" + esc(month) + "</small>";
-    $("rfName").value = e?.name || "";
-    const lastDay = new Date(Date.UTC(+month.slice(0, 4), +month.slice(5, 7), 0)).getUTCDate();
-    $("rfDate").min = month + "-01";
-    $("rfDate").max = month + "-" + String(lastDay).padStart(2, "0");
-    $("rfDate").value = e ? (e.date || "") : (R.view === "staff" ? "" : today.slice(0, 7) === month ? today : "");
-    $("rfArea").value = e?.area || "";
-    $("rfNote").value = e?.note || "";
-    $("rfError").textContent = "";
-    $("rosterDelete").textContent = id ? "삭제" : "취소";
-    $("rosterDelete").className = id ? "btn danger" : "btn ghost";
-    openPanel("rosterSheet", "rosterBackdrop");
-  }
-  function closeEditor() {
-    if (R.busy) return;
-    R.editing = null;
-    hidePanel("rosterSheet", "rosterBackdrop");
-  }
-  async function saveEditor() {
-    const ed = R.editing;
-    if (!ed || R.busy) return;
-    const entry = cleanRosterEntry({
-      name: $("rfName").value, date: $("rfDate").value,
-      area: $("rfArea").value, note: $("rfNote").value, updatedAt: Date.now(),
+  function parseWorkbookRows(sheets, X) {
+    // sheets: [{name, rows}]
+    const main = sheets.find((s) => s.rows.some((r) => r.some((c) => String(c ?? "").trim() === "날짜"))) || sheets[0];
+    const hi = main.rows.findIndex((r) => r.some((c) => String(c ?? "").trim() === "날짜"));
+    if (hi < 0) throw new Error("'날짜' 열이 있는 근무표 양식을 찾지 못했습니다. 엑셀 양식을 내려받아 사용해 주세요.");
+    const header = main.rows[hi];
+    const dateCol = header.findIndex((c) => String(c ?? "").trim() === "날짜");
+    const cols = {};
+    header.forEach((h, i) => { const k = headerSlot(h); if (k) cols[i] = k; });
+    if (!Object.keys(cols).length) throw new Error("조 칸 머리글(예: 1조-1L)을 찾지 못했습니다. 엑셀 양식을 내려받아 사용해 주세요.");
+    const days = {};
+    const skipped = [];
+    main.rows.slice(hi + 1).forEach((r) => {
+      const d = excelDate(r[dateCol], X);
+      if (!d || !M.validDate(d)) return;
+      const cells = {};
+      Object.entries(cols).forEach(([i, k]) => { const n = M.cleanName(r[Number(i)]); if (n) cells[k] = n; });
+      if (Object.keys(cells).length) days[d] = cells;
     });
-    const err = validateEntry(entry, ed.month);
-    if (err) { $("rfError").textContent = err; return; }
-    const ok = await mutate(ed.month, { type: "put", id: ed.id || newId(), entry });
-    if (ok) closeEditor();
-  }
-  async function deleteEditor() {
-    const ed = R.editing;
-    if (!ed || R.busy) return;
-    if (!ed.id) { closeEditor(); return; }
-    const ok = await confirmDialog("채혈자 삭제", "'" + $("rfName").value.trim() + "' 항목을 명단에서 삭제할까요?", "삭제");
-    if (!ok) return;
-    if (await mutate(ed.month, { type: "delete", id: ed.id })) closeEditor();
-  }
-
-  function changeMonth(month) {
-    if (!validMonth(month)) { $("rosterMonth").value = R.month; return; }
-    R.month = month;
-    render();
-  }
-
-  /* ---------- 파일 불러오기 ---------- */
-  function decodeCsv(buf) {
-    const b = new Uint8Array(buf);
-    if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder("utf-16le").decode(b);
-    if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder("utf-16be").decode(b);
-    try { return new TextDecoder("utf-8", { fatal: true }).decode(b).replace(/^\uFEFF/, ""); }
-    catch (e) { return new TextDecoder("euc-kr").decode(b); }
-  }
-
-  function newImport(kind, fileName) {
-    const month = R.month;
-    return {
-      kind, fileName, month, rows: [], loading: true, error: "",
-      mode: entries(month).length ? "append" : "replace",
-      progress: 0, progressText: "파일을 읽는 중입니다…",
-      skipped: 0, ocrText: "", worker: null, cancelled: false,
-    };
-  }
-
-  function readSheet(imp, sheetName) {
-    const X = imp.X;
-    const ws = imp.wb.Sheets[sheetName];
-    imp.sheet = sheetName;
-    let rows = [];
-    let merges = [];
-    if (ws && ws["!ref"]) {
-      const range = X.utils.decode_range(ws["!ref"]);
-      range.s = { r: 0, c: 0 };
-      if (range.e.r > 5000 || range.e.c > 200) throw new Error("시트가 너무 큽니다. 필요한 명단만 별도 시트로 저장해 주세요.");
-      rows = X.utils.sheet_to_json(ws, { header: 1, defval: "", raw: true, blankrows: true, range });
-      merges = ws["!merges"] || [];
-    }
-    imp.table = rows;
-    imp.merges = merges;
-    imp.cfg = detectLayout(rows, imp.month);
-    rebuild(imp);
-  }
-
-  function rebuild(imp) {
-    const res = convertTable(imp.table, imp.cfg, imp.month, imp.merges, imp.date1904);
-    imp.rows = res.entries;
-    imp.skipped = res.skipped;
-  }
-
-  async function importExcel(file) {
-    if (!file) return;
-    if (!/\.(xlsx|xls|csv)$/i.test(file.name)) { toast("엑셀(.xlsx, .xls) 또는 CSV 파일을 선택해 주세요."); return; }
-    if (file.size > 20 * 1024 * 1024) { toast("파일이 너무 큽니다. 20MB 이하 파일을 선택해 주세요."); return; }
-    const imp = newImport("excel", file.name);
-    R.imp = imp;
-    openPanel("importSheet", "importBackdrop");
-    renderImport();
-    try {
-      const [X, buf] = await Promise.all([loadScript(XLSX_URL, "XLSX"), file.arrayBuffer()]);
-      if (imp.cancelled) return;
-      imp.X = X;
-      if (/\.csv$/i.test(file.name)) {
-        imp.wb = X.read(decodeCsv(buf), { type: "string", raw: true });
-      } else {
-        imp.wb = X.read(new Uint8Array(buf), { type: "array", cellDates: false });
-      }
-      imp.date1904 = !!imp.wb.Workbook?.WBProps?.date1904;
-      let chosen = imp.wb.SheetNames[0];
-      for (const name of imp.wb.SheetNames) {
-        const ws = imp.wb.Sheets[name];
-        if (!ws || !ws["!ref"]) continue;
-        const range = X.utils.decode_range(ws["!ref"]);
-        range.s = { r: 0, c: 0 };
-        range.e.r = Math.min(range.e.r, 39);
-        range.e.c = Math.min(range.e.c, 200);
-        const sample = X.utils.sheet_to_json(ws, { header: 1, defval: "", raw: true, range });
-        const cfg = detectLayout(sample, imp.month);
-        if (cfg.header >= 0 && (cfg.layout === "grid" || cfg.map.name >= 0)) { chosen = name; break; }
-      }
-      if (!chosen) throw new Error("파일에 시트가 없습니다.");
-      readSheet(imp, chosen);
-      imp.loading = false;
-    } catch (e) {
-      if (imp.cancelled) return;
-      imp.loading = false;
-      imp.error = "엑셀 파일을 읽지 못했습니다. " + (e?.message || "파일 형식을 확인해 주세요.");
-    }
-    if (R.imp === imp) renderImport();
-  }
-
-  async function prepareImage(file) {
-    const url = URL.createObjectURL(file);
-    try {
-      const img = new Image();
-      await new Promise((resolve, reject) => {
-        img.onload = resolve;
-        img.onerror = reject;
-        img.src = url;
+    let slots = null, fallback = true;
+    const ss = sheets.find((s) => /설정|담당/.test(s.name));
+    if (ss) {
+      const tmp = {};
+      ss.rows.forEach((r) => {
+        const k = headerSlot(r[0]);
+        if (k) { tmp[k] = M.legendToTargets(String(r[1] ?? "")); return; }
+        if (/오른쪽 칸이 비어/.test(String(r[0] ?? "")) && /아니오|아니요|N/i.test(String(r[1] ?? ""))) fallback = false;
       });
-      const w = img.naturalWidth, h = img.naturalHeight;
-      if (!w || !h) return file;
-      const scale = Math.min(1, 2400 / Math.max(w, h));
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.round(w * scale));
-      canvas.height = Math.max(1, Math.round(h * scale));
-      const c = canvas.getContext("2d");
-      c.fillStyle = "#fff";
-      c.fillRect(0, 0, canvas.width, canvas.height);
-      c.drawImage(img, 0, 0, canvas.width, canvas.height);
-      return canvas;
-    } catch (e) {
-      return file;
-    } finally {
-      URL.revokeObjectURL(url);
+      if (Object.keys(tmp).length) { slots = { ...M.DEFAULT_SLOTS }; M.SLOT_KEYS.forEach((k) => { if (k in tmp) slots[k] = tmp[k]; }); }
     }
-  }
-
-  function stopWorker(imp) {
-    if (imp.worker) {
-      const w = imp.worker;
-      imp.worker = null;
-      try { Promise.resolve(w.terminate()).catch(() => {}); } catch (e) {}
-    }
-  }
-
-  async function importPhoto(file) {
-    if (!file) return;
-    if (file.type && !file.type.startsWith("image/") && !/\.(heic|heif|jpe?g|png|webp)$/i.test(file.name)) {
-      toast("사진 파일을 선택해 주세요."); return;
-    }
-    if (file.size > 30 * 1024 * 1024) { toast("사진이 너무 큽니다. 30MB 이하 사진을 선택해 주세요."); return; }
-    const imp = newImport("photo", file.name);
-    R.imp = imp;
-    imp.progressText = "사진 인식 준비 중입니다…";
-    openPanel("importSheet", "importBackdrop");
-    renderImport();
-    try {
-      const [T, image] = await Promise.all([loadScript(OCR_URL, "Tesseract"), prepareImage(file)]);
-      if (imp.cancelled) return;
-      const logger = (m) => {
-        if (imp.cancelled) return;
-        const recognizing = m.status === "recognizing text";
-        const p = Math.max(0, Math.min(1, Number(m.progress) || 0));
-        imp.progress = Math.round((recognizing ? 30 + p * 70 : p * 30));
-        imp.progressText = recognizing ? "사진 속 글자를 읽는 중입니다…" : "사진 인식 준비 중입니다…";
-        const bar = $("ocrProgress"), label = $("ocrProgressText");
-        if (bar) bar.value = imp.progress;
-        if (label) label.textContent = imp.progressText + " " + imp.progress + "%";
-      };
-      const worker = await T.createWorker("kor+eng", 1, { logger });
-      if (imp.cancelled) { await worker.terminate(); return; }
-      imp.worker = worker;
-      const result = await worker.recognize(image);
-      if (imp.cancelled) return;
-      imp.ocrText = result?.data?.text || "";
-      imp.rows = parseOcr(imp.ocrText, imp.month);
-      imp.loading = false;
-    } catch (e) {
-      if (imp.cancelled) return;
-      imp.loading = false;
-      imp.error = "사진에서 글자를 읽지 못했습니다. 인터넷 연결을 확인하고 다시 시도하거나, 아래에서 직접 행을 추가해 주세요.";
-    } finally {
-      stopWorker(imp);
-    }
-    if (R.imp === imp) renderImport();
-  }
-
-  /* ---------- 불러오기 미리보기 ---------- */
-  function colName(i) {
-    let s = "", n = i + 1;
-    while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); }
-    return s;
-  }
-  function columnOptions(imp, selected, optional = true) {
-    const cfg = imp.cfg;
-    let width = 0;
-    imp.table.slice(0, 100).forEach((r) => { width = Math.max(width, (r || []).length); });
-    if (cfg.header >= 0) width = Math.max(width, (imp.table[cfg.header] || []).length);
-    let html = optional ? '<option value="-1">사용 안 함</option>' : "";
-    for (let c = 0; c < width; c++) {
-      const h = cfg.header >= 0 ? imp.table[cfg.header]?.[c] : "";
-      const first = imp.table[cfg.header + 1]?.[c];
-      const sample = h !== undefined && h !== "" ? h : first;
-      const label = colName(c) + "열" + (sample !== undefined && sample !== "" ? " · " + String(sample).slice(0, 24) : "");
-      html += '<option value="' + c + '"' + (selected === c ? " selected" : "") + '>' + esc(label) + '</option>';
-    }
-    return html;
-  }
-  function option(value, label, selected) {
-    return '<option value="' + esc(value) + '"' + (String(value) === String(selected) ? " selected" : "") + '>' + esc(label) + '</option>';
-  }
-
-  function mappingHTML(imp) {
-    const cfg = imp.cfg;
-    let h = '<div class="mapping">';
-    if (imp.wb.SheetNames.length > 1) {
-      h += '<label class="map-field wide"><span>시트</span><select id="impSheet">' +
-        imp.wb.SheetNames.map((n) => option(n, n, imp.sheet)).join("") + '</select></label>';
-    }
-    h += '<label class="map-field"><span>파일 형식</span><select id="impLayout">' +
-      option("list", "목록형 (한 줄에 한 명)", cfg.layout) +
-      option("grid", "달력형 (가로로 날짜)", cfg.layout) + '</select></label>';
-    h += '<label class="map-field"><span>머리글 행</span><select id="impHeader">' +
-      (cfg.layout === "list" ? option(-1, "머리글 없음", cfg.header) : "") +
-      imp.table.slice(0, Math.max(40, cfg.header + 1)).map((r, i) => {
-        const preview = (r || []).filter((v) => String(v ?? "").trim() !== "").slice(0, 3).join(", ");
-        return option(i, (i + 1) + "행" + (preview ? " · " + preview.slice(0, 30) : ""), cfg.header);
-      }).join("") + '</select></label>';
-    if (cfg.layout === "list") {
-      ["name", "date", "area", "shift", "note"].forEach((f) => {
-        const label = f === "note" ? "비고" : f === "name" ? "이름 *" : LABELS[f];
-        h += '<label class="map-field"><span>' + label + '</span><select data-map="' + f + '">' + columnOptions(imp, cfg.map[f]) + '</select></label>';
-      });
-      h += '<label class="map-check wide"><input id="impFill" type="checkbox"' + (cfg.fillDates ? " checked" : "") + '> 빈 날짜를 바로 위 행의 날짜로 채우기</label>';
-    } else {
-      h += '<label class="map-field"><span>이름 열 *</span><select id="impGridName">' + columnOptions(imp, cfg.gridName, false) + '</select></label>';
-      h += '<label class="map-field"><span>기본 담당 열</span><select id="impGridArea">' + columnOptions(imp, cfg.gridArea) + '</select></label>';
-      h += '<label class="map-field wide"><span>날짜 칸의 내용</span><select id="impCellMode">' +
-        option("auto", "자동 (근무 코드와 담당 구분)", cfg.cellMode) +
-        option("area", "모두 담당 층/병동으로 저장", cfg.cellMode) +
-        option("note", "모두 근무/비고로 저장", cfg.cellMode) + '</select></label>';
-    }
-    h += '</div>';
-    return h;
-  }
-
-  function draftHTML(e, i, month) {
-    const err = validateEntry(e, month);
-    const valid = !e.date || validDate(e.date);
-    const field = (f) => {
-      if (f === "date") {
-        return '<label class="draft-field"><span>날짜 (선택)</span><input class="r-input" data-draft="' + i + '" data-key="date" type="' +
-          (valid ? "date" : "text") + '" value="' + esc(e.date || "") + '"' +
-          (valid ? ' min="' + month + '-01" max="' + month + '-31"' : ' placeholder="YYYY-MM-DD"') + '></label>';
-      }
-      return '<label class="draft-field"><span>' + (f === "name" ? "이름 *" : LABELS[f]) + '</span><input class="r-input" data-draft="' + i +
-        '" data-key="' + f + '" type="text" value="' + esc(e[f] || "") + '" maxlength="' + LIMITS[f] + '"></label>';
-    };
-    return '<div class="draft-row' + (err ? " invalid" : "") + '" data-draft-row="' + i + '">' +
-      '<div class="draft-top"><span>' + (i + 1) + '번</span><button type="button" class="draft-remove" data-remove="' + i + '">삭제</button></div>' +
-      '<div class="draft-grid">' + field("date") + field("name") + field("area") + field("note") + '</div>' +
-      '<div class="draft-error"' + (err ? "" : " hidden") + '>' + esc(err) + '</div></div>';
-  }
-
-  function renderDrafts() {
-    const imp = R.imp;
-    if (!imp) return;
-    const box = $("importDrafts");
-    if (!box) return;
-    const limit = imp.showLimit || 150;
-    const visible = imp.rows.slice(0, limit);
-    $("importCount").textContent = "저장할 명단 " + imp.rows.length + "건" + (imp.skipped ? " · 이름이 없는 " + imp.skipped + "행 제외" : "");
-    box.innerHTML = visible.length
-      ? visible.map((e, i) => draftHTML(e, i, imp.month)).join("")
-      : '<div class="empty-msg">읽어 온 명단이 없습니다.<br>' + (imp.kind === "excel" ? "파일 형식과 열 연결을 확인해 주세요." : "아래에서 직접 행을 추가할 수 있습니다.") + '</div>';
-    if (imp.rows.length > limit) {
-      box.insertAdjacentHTML("beforeend", '<button id="impMore" type="button" class="btn block">나머지 ' + (imp.rows.length - limit) + '건 더 보기</button>');
-      $("impMore").onclick = () => { imp.showLimit = limit + 150; renderDrafts(); };
-    }
-    $("importError").textContent = "";
-    updateSaveButton();
-  }
-
-  function updateSaveButton() {
-    const imp = R.imp;
-    $("importSave").disabled = !imp || imp.loading || !imp.rows.length || R.busy;
-    $("importSave").textContent = imp && !imp.loading && imp.rows.length ? imp.rows.length + "건 저장" : "저장";
-  }
-
-  function renderImport() {
-    const imp = R.imp;
-    if (!imp) return;
-    const body = $("importBody");
-    $("importTitle").innerHTML = (imp.kind === "photo" ? "사진 명단 확인" : imp.kind === "local" ? "기기 명단 공유하기" : "엑셀 명단 확인") +
-      " <small>" + esc(imp.month) + "</small>";
-    let h = '<div class="import-file">' + esc(imp.fileName) + '</div>';
-    if (imp.kind === "photo") {
-      h += '<div class="preview-note"><b>자동 인식(베타) — 확인 후 저장</b><br>사진 속 글자는 잘못 읽힐 수 있습니다. 이름과 날짜를 확인·수정한 뒤 저장해 주세요.</div>';
-    }
-    if (imp.loading) {
-      h += '<div class="ocr-loading"><progress id="ocrProgress" max="100"' + (imp.kind === "photo" ? ' value="' + imp.progress + '"' : '') + '></progress>' +
-        '<div id="ocrProgressText" role="status">' + esc(imp.progressText) + '</div></div>';
-      body.innerHTML = h;
-      updateSaveButton();
-      return;
-    }
-    if (imp.error) h += '<div class="r-error import-load-error" role="alert">' + esc(imp.error) + '</div>';
-    if (imp.kind === "excel" && imp.table) {
-      h += '<h3 class="import-sub">열 연결 확인</h3>' + mappingHTML(imp);
-      // 다른 달의 날짜가 대부분이면 해당 월로 전환 제안
+    const dates = Object.keys(days).sort();
+    let month = currentMonth();
+    if (dates.length) {
       const counts = {};
-      imp.rows.forEach((e) => { if (validDate(e.date)) { const m = e.date.slice(0, 7); counts[m] = (counts[m] || 0) + 1; } });
-      const top = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0];
-      if (top && top !== imp.month) {
-        h += '<div class="preview-note">파일의 날짜는 주로 ' + esc(top) + '입니다. 현재 선택한 월은 ' + esc(imp.month) + '입니다. ' +
-          '<button type="button" id="impSwitchMonth" class="linklike" data-month="' + esc(top) + '">' + esc(top) + ' 명단으로 바꾸기</button></div>';
-      }
+      dates.forEach((d) => { const m = M.sheetMonthOf(d); counts[m] = (counts[m] || 0) + 1; });
+      month = Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0];
     }
-    if (imp.kind === "photo") {
-      h += '<details class="ocr-raw"><summary>인식된 원문 보기 · 수정</summary>' +
-        '<textarea id="ocrRaw" rows="6" aria-label="인식된 원문">' + esc(imp.ocrText) + '</textarea>' +
-        '<button id="ocrReparse" type="button" class="btn small block">원문으로 다시 만들기</button></details>';
-    }
-    if (imp.kind === "excel" && imp.error && !imp.table) {
-      body.innerHTML = h;
-      updateSaveButton();
-      return;
-    }
-    h += '<div class="import-mode"><div class="field-label">저장 방법</div>' +
-      '<label><input type="radio" name="importMode" value="replace"' + (imp.mode === "replace" ? " checked" : "") + '> 기존 명단 교체</label>' +
-      '<label><input type="radio" name="importMode" value="append"' + (imp.mode === "append" ? " checked" : "") + '> 기존 명단에 추가</label>' +
-      '<div class="roster-muted">현재 ' + esc(imp.month) + '에 저장된 명단: ' + entries(imp.month).length + '건</div></div>';
-    h += '<h3 class="import-sub" id="importCount"></h3><div id="importError" class="r-error" role="alert"></div><div id="importDrafts"></div>' +
-      '<button id="impAddRow" type="button" class="btn block imp-add">+ 행 추가</button>';
-    body.innerHTML = h;
-    renderDrafts();
+    return { month, days, slots, fallback, skipped };
   }
 
-  function finishImport() {
-    const imp = R.imp;
-    if (imp) {
-      imp.cancelled = true;
-      stopWorker(imp);
-    }
-    R.imp = null;
-    hidePanel("importSheet", "importBackdrop");
-    $("importBody").innerHTML = "";
-  }
-  async function cancelImport() {
-    if (R.busy) return;
-    const imp = R.imp;
-    if (imp && !imp.loading && imp.rows.length && imp.kind !== "local") {
-      const ok = await confirmDialog("불러오기 취소", "저장하지 않은 내용을 닫을까요?", "닫기");
-      if (!ok) return;
-    }
-    finishImport();
+  function parseJson(text) {
+    const v = JSON.parse(text);
+    if (!v || typeof v !== "object") throw new Error("JSON 형식이 올바르지 않습니다.");
+    const sheet = M.normalizeSheet(v);
+    const month = M.validMonth(v.month) ? v.month : currentMonth();
+    return { month, days: sheet.days, slots: sheet.slots, fallback: sheet.fallback, skipped: [] };
   }
 
-  async function saveImport() {
-    const imp = R.imp;
-    if (!imp || imp.loading || R.busy || !imp.rows.length) return;
-    const bad = [];
-    imp.rows.forEach((e, i) => { const err = validateEntry(e, imp.month); if (err) bad.push({ i, err }); });
-    if (bad.length) {
-      imp.showLimit = Math.max(imp.showLimit || 150, bad[0].i + 1);
-      renderDrafts();
-      $("importError").textContent = bad.length + "개 행을 수정해 주세요. " + (bad[0].i + 1) + "번: " + bad[0].err;
-      const el = document.querySelector('[data-draft-row="' + bad[0].i + '"]');
-      if (el) el.scrollIntoView({ block: "center" });
-      return;
-    }
-    if (imp.mode === "replace" && entries(imp.month).length) {
-      const ok = await confirmDialog("기존 명단 교체", imp.month + "의 기존 명단 " + entries(imp.month).length + "건을 새 명단 " + imp.rows.length + "건으로 교체할까요?", "교체");
-      if (!ok) return;
-    }
-    const items = {};
-    const now = Date.now();
-    imp.rows.forEach((e) => { items[newId()] = cleanRosterEntry({ ...e, updatedAt: now }); });
-
-    if (imp.kind === "local" && R.status !== "live") {
-      $("importError").textContent = "공유 명단에 연결되어 있지 않습니다. 연결을 다시 확인해 주세요.";
-      return;
-    }
-    const ok = await mutate(imp.month, { type: imp.mode, items });
-    if (!ok) { updateSaveButton(); return; }
-    if (imp.kind === "local" && R.status === "live") {
-      writeLocal("fallback", imp.month, {});
-    }
-    finishImport();
-    R.month = imp.month;
-    render();
-  }
-
-  /* ---------- CSV ---------- */
-  function download() {
-    const list = entries();
-    const safe = (v) => {
-      let s = String(v ?? "");
-      if (/^[=+@-]/.test(s) || /^[\t\r]/.test(s)) s = "'" + s;
-      return csvCell(s);
-    };
-    const lines = [["날짜", "이름", "담당", "비고"].map(csvCell).join(",")];
-    list.forEach((e) => lines.push([e.date || "", e.name, e.area || "", e.note || ""].map(safe).join(",")));
-    const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "채혈자명단_" + R.month + ".csv";
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1500);
-    toast(list.length ? "명단 CSV 파일을 내려받았습니다." : "이 달에는 명단이 없습니다.");
-  }
-
-  /* ---------- 이벤트 ---------- */
-  $("rosterPrev").addEventListener("click", () => changeMonth(shiftMonth(R.month, -1)));
-  $("rosterNext").addEventListener("click", () => changeMonth(shiftMonth(R.month, 1)));
-  $("rosterCurrent").addEventListener("click", () => changeMonth(ctx.getToday().slice(0, 7)));
-  $("rosterMonth").addEventListener("change", (e) => changeMonth(e.target.value));
-  $("rosterViewSwitch").addEventListener("click", (e) => {
-    const b = e.target.closest("[data-rview]");
-    if (b) { R.view = b.dataset.rview; render(); }
-  });
-  $("rosterExcelBtn").addEventListener("click", () => $("rosterExcel").click());
-  $("rosterPhotoBtn").addEventListener("click", () => $("rosterPhoto").click());
-  $("rosterExcel").addEventListener("change", (e) => { const f = e.target.files[0]; e.target.value = ""; importExcel(f); });
-  $("rosterPhoto").addEventListener("change", (e) => { const f = e.target.files[0]; e.target.value = ""; importPhoto(f); });
-  $("rosterAdd").addEventListener("click", () => openEditor());
-  $("rosterList").addEventListener("click", (e) => {
-    const b = e.target.closest("[data-roster-id]");
-    if (b) openEditor(b.dataset.rosterId);
-  });
-  $("rosterClose").addEventListener("click", closeEditor);
-  $("rosterBackdrop").addEventListener("click", closeEditor);
-  $("rosterSave").addEventListener("click", saveEditor);
-  $("rosterDelete").addEventListener("click", deleteEditor);
-  $("rfNoDate").addEventListener("click", () => { $("rfDate").value = ""; });
-  $("rosterCsv").addEventListener("click", download);
-  $("rosterClear").addEventListener("click", async () => {
-    const month = R.month;
-    const n = entries(month).length;
-    if (!n) { toast("이 달에는 삭제할 명단이 없습니다."); return; }
-    const ok = await confirmDialog("이달 명단 모두 삭제", month + "의 채혈자 명단 " + n + "건을 모두 삭제할까요?\n다른 달의 명단과 병동 채혈 기록은 유지됩니다.", "모두 삭제");
-    if (ok) await mutate(month, { type: "clear" });
-  });
-
-  $("rosterNotice").addEventListener("click", async (e) => {
-    const b = e.target.closest("[data-ract]");
-    if (!b) return;
-    if (b.dataset.ract === "retry") { connect(); return; }
-    if (b.dataset.ract === "migrate") {
-      const imp = newImport("local", "이 기기에 저장된 명단");
-      imp.loading = false;
-      imp.rows = listFrom(R.fallback[R.month]).map(({ date = "", name = "", area = "", note = "" }) => ({ date, name, area, note }));
-      R.imp = imp;
-      openPanel("importSheet", "importBackdrop");
-      renderImport();
-    }
-    if (b.dataset.ract === "discard") {
-      const month = R.month;
-      if (await confirmDialog("기기 명단 삭제", "이 기기에만 저장된 " + month + " 명단을 삭제할까요?\n공유 명단은 유지됩니다.", "삭제")) {
-        writeLocal("fallback", month, {});
-        render();
-      }
-    }
-  });
-
-  $("importClose").addEventListener("click", cancelImport);
-  $("importCancel").addEventListener("click", cancelImport);
-  $("importBackdrop").addEventListener("click", cancelImport);
-  $("importSave").addEventListener("click", saveImport);
-
-  $("importBody").addEventListener("input", (e) => {
-    const t = e.target;
-    const imp = R.imp;
-    if (!imp || !t.matches("[data-draft]")) return;
-    const i = Number(t.dataset.draft);
-    imp.rows[i][t.dataset.key] = t.value;
-    const err = validateEntry(imp.rows[i], imp.month);
-    const row = t.closest(".draft-row");
-    row.classList.toggle("invalid", !!err);
-    const er = row.querySelector(".draft-error");
-    er.textContent = err;
-    er.classList.toggle("hidden", !err);
-  });
-
-  $("importBody").addEventListener("change", (e) => {
-    const t = e.target, imp = R.imp;
-    if (!imp) return;
-    if (t.name === "importMode") { imp.mode = t.value; return; }
-    if (imp.kind !== "excel" || !imp.table) return;
+  async function importFile(file) {
+    if (!file) return;
     try {
-      if (t.id === "impSheet") {
-        readSheet(imp, t.value);
-      } else if (t.id === "impLayout") {
-        let header = imp.cfg.header;
-        if (t.value === "grid" && header < 0) header = 0;
-        imp.cfg = makeConfig(t.value, header, imp.table, imp.month);
-        rebuild(imp);
-      } else if (t.id === "impHeader") {
-        const old = imp.cfg;
-        const cfg = makeConfig(old.layout, Number(t.value), imp.table, imp.month);
-        if (cfg.layout === "list" && cfg.header < 0) {
-          cfg.map = { date: -1, name: -1, area: -1, shift: -1, note: -1, ...autoMap([]) };
-          cfg.map.name = old.map.name >= 0 ? old.map.name : 0;
-        }
-        imp.cfg = cfg;
-        rebuild(imp);
-      } else if (t.matches("[data-map]")) {
-        imp.cfg.map[t.dataset.map] = Number(t.value);
-        rebuild(imp);
-      } else if (t.id === "impGridName") {
-        imp.cfg.gridName = Number(t.value); rebuild(imp);
-      } else if (t.id === "impGridArea") {
-        imp.cfg.gridArea = Number(t.value); rebuild(imp);
-      } else if (t.id === "impCellMode") {
-        imp.cfg.cellMode = t.value; rebuild(imp);
-      } else if (t.id === "impFill") {
-        imp.cfg.fillDates = t.checked; rebuild(imp);
-      } else return;
-      renderImport();
-    } catch (err) {
-      toast(err?.message || "설정을 적용하지 못했습니다.");
+      let parsed;
+      if (/\.json$/i.test(file.name) || file.type === "application/json") {
+        parsed = parseJson(await file.text());
+      } else if (/\.csv$/i.test(file.name)) {
+        const X = await xlsx();
+        const text = (await file.text()).replace(/^\ufeff/, "");
+        const wb = X.read(text, { type: "string", raw: true });
+        parsed = parseWorkbookRows([{ name: "근무표", rows: X.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: "" }) }], X);
+      } else if (/\.(xlsx|xls)$/i.test(file.name)) {
+        const X = await xlsx();
+        const wb = X.read(await file.arrayBuffer(), { type: "array", cellDates: true });
+        parsed = parseWorkbookRows(wb.SheetNames.map((n) => ({ name: n, rows: X.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: "" }) })), X);
+      } else {
+        toast("엑셀(.xlsx, .xls), CSV 또는 JSON 파일을 선택해 주세요.");
+        return;
+      }
+      openImportPreview(parsed, file.name);
+    } catch (e) {
+      console.error("roster import error", e);
+      toast(e?.message && /[가-힣]/.test(e.message) ? e.message : "파일을 읽지 못했습니다.");
     }
-  });
+  }
 
-  $("importBody").addEventListener("click", (e) => {
-    const imp = R.imp;
-    if (!imp) return;
-    const rm = e.target.closest("[data-remove]");
-    if (rm) {
-      imp.rows.splice(Number(rm.dataset.remove), 1);
-      renderDrafts();
-      return;
+  function openImportPreview(p, fileName) {
+    R.imp = p;
+    const dates = M.sheetDates(p.month);
+    const filled = Object.values(p.days).reduce((n, c) => n + Object.keys(c).length, 0);
+    const outside = Object.keys(p.days).filter((d) => !dates.includes(d));
+    const existing = Object.keys(getSheet(p.month).days).length;
+    const preview = { days: p.days, slots: p.slots, fallback: p.fallback };
+    const rows = dates.map((d) => {
+      const c = p.days[d] || {};
+      return "<tr><th>" + Number(d.slice(5, 7)) + "/" + Number(d.slice(8)) + " " + WD[M.weekdayIdx(d)] + "</th>" + M.SLOT_KEYS.map((k) => "<td>" + esc(c[k] || "") + "</td>").join("") + "</tr>";
+    }).join("");
+    $("rsImpBody").innerHTML =
+      '<div class="field"><label class="field-label" for="rsImpMonth">저장할 근무표 월</label><input id="rsImpMonth" class="r-input" type="month" value="' + esc(p.month) + '"></div>' +
+      '<p class="roster-muted">' + esc(fileName) + " · 입력된 칸 " + filled + "개 · 날짜 " + Object.keys(p.days).length + "일" + (p.slots ? " · 담당층 설정 포함" : "") + "</p>" +
+      (existing ? '<p class="preview-note">이 달에 이미 저장된 시트(' + existing + '일)가 있습니다. 저장하면 이 달 시트가 파일 내용으로 교체됩니다.</p>' : "") +
+      (outside.length ? '<p class="preview-note">이 달 근무표 범위 밖의 날짜: ' + esc(outside.join(", ")) + "</p>" : "") +
+      '<div class="rs-grid-wrap"><table class="rs-grid preview"><thead><tr><th>날짜</th>' + M.SLOT_KEYS.map((k) => "<th>" + M.slotLabel(k) + "</th>").join("") + "</tr></thead><tbody>" + rows + "</tbody></table></div>" +
+      '<p class="roster-help">내용을 확인한 뒤 저장하세요. 저장 후에도 시트 편집에서 고칠 수 있습니다.</p>';
+    void preview;
+    $("rsImpBackdrop").classList.remove("hidden");
+    $("rsImpSheet").classList.remove("hidden");
+    document.body.classList.add("sheet-open");
+  }
+  function closeImport() {
+    R.imp = null;
+    $("rsImpBackdrop").classList.add("hidden");
+    $("rsImpSheet").classList.add("hidden");
+    document.body.classList.remove("sheet-open");
+  }
+  async function saveImport() {
+    if (!R.imp) return;
+    const m = $("rsImpMonth").value;
+    const month = M.validMonth(m) ? m : R.imp.month;
+    const p = R.imp;
+    const ok = await saveSheet(month, (s) => {
+      s.days = JSON.parse(JSON.stringify(p.days));
+      if (p.slots) s.slots = { ...p.slots };
+      s.fallback = p.fallback !== false;
+    });
+    if (ok) {
+      closeImport();
+      R.panel = "sheet";
+      const dates = M.sheetDates(month);
+      if (!dates.includes(R.date)) { R.date = dates.find((d) => d >= month + "-01") || dates[0]; R.followToday = false; }
+      images.setMonth(month);
+      renderAll();
+      toast(month + " 근무표 시트를 저장했습니다.");
     }
-    if (e.target.closest("#impAddRow")) {
-      imp.rows.push({ date: "", name: "", area: "", note: "" });
-      imp.showLimit = Math.max(imp.showLimit || 150, imp.rows.length);
-      renderDrafts();
-      const last = document.querySelector('[data-draft-row="' + (imp.rows.length - 1) + '"]');
-      if (last) last.scrollIntoView({ block: "center" });
-    } else if (e.target.closest("#ocrReparse")) {
-      imp.ocrText = $("ocrRaw").value;
-      imp.rows = parseOcr(imp.ocrText, imp.month);
-      renderDrafts();
-    } else if (e.target.closest("#impSwitchMonth")) {
-      const m = e.target.closest("#impSwitchMonth").dataset.month;
-      imp.month = m;
-      imp.mode = entries(m).length ? "append" : "replace";
-      rebuild(imp);
-      renderImport();
-    }
-  });
+  }
 
-  document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape" || !$("confirmBox").classList.contains("hidden")) return;
-    if (R.imp) cancelImport();
-    else if (R.editing) closeEditor();
+  /* ---------------- 병동 화면 연동 ---------------- */
+  function assigneeText(ward, date = ctx.getToday()) {
+    if (M.weekdayIdx(date) === 0) return "";
+    const sheet = sheetForDate(date);
+    if (!sheet.days[date]) return "";
+    const list = M.wardAssignee(sheet, date, ward);
+    return list.map((x) => x.name).join("·");
+  }
+  function renderWardHint() {
+    const el = $("wardRosterHint");
+    const ward = ctx.getEditingWard?.();
+    if (!el || !ward) return;
+    const date = ctx.getToday();
+    const sheet = sheetForDate(date);
+    let text = "";
+    if (M.weekdayIdx(date) !== 0 && sheet.days[date]) {
+      const list = M.wardAssignee(sheet, date, ward);
+      const slots = M.slotsOf(sheet);
+      const mapped = M.SLOT_KEYS.some((k) => M.parseTargets(slots[k]).includes(ward));
+      if (list.length) text = "오늘 담당자: " + list.map((x) => x.name + " (" + GROUP_NAME[x.group] + ")").join(", ");
+      else text = mapped ? "오늘 담당자: 미지정" : "오늘 담당자: 미지정 (근무표 담당층 설정에 없는 병동)";
+    }
+    el.textContent = text;
+    el.classList.toggle("hidden", !text);
+  }
+
+  /* ---------------- 이벤트 ---------------- */
+  function setDate(d) {
+    if (!M.validDate(d)) return;
+    R.date = d;
+    R.followToday = d === ctx.getToday();
+    images.setMonth(currentMonth());
+    renderAll();
+  }
+  function stepDay(n) {
+    let d = M.addDays(R.date, n);
+    if (M.weekdayIdx(d) === 0) d = M.addDays(d, n);
+    setDate(d);
+  }
+
+  $("rsPrev").addEventListener("click", () => stepDay(-1));
+  $("rsNext").addEventListener("click", () => stepDay(1));
+  $("rsToday").addEventListener("click", () => setDate(ctx.getToday()));
+  $("rsDate").addEventListener("change", (e) => setDate(e.target.value));
+  $("rsPanelSwitch").addEventListener("click", (e) => {
+    const b = e.target.closest(".seg"); if (!b) return;
+    R.panel = b.dataset.panel; renderAll();
   });
-  window.addEventListener("storage", (e) => {
-    if (e.key === PREVIEW_KEY) { R.preview = readLocal(PREVIEW_KEY); render(); }
-    if (e.key === FALLBACK_KEY) { R.fallback = readLocal(FALLBACK_KEY); render(); }
+  $("rsModeSwitch").addEventListener("click", (e) => {
+    const b = e.target.closest(".seg"); if (!b) return;
+    R.mode = b.dataset.mode; renderView();
   });
+  $("rsMyName").addEventListener("input", (e) => {
+    R.myName = e.target.value.trim();
+    try { localStorage.setItem(MY_NAME_KEY, R.myName); } catch (err) {}
+    renderView();
+  });
+  $("rsMyClear").addEventListener("click", () => {
+    R.myName = ""; $("rsMyName").value = "";
+    try { localStorage.removeItem(MY_NAME_KEY); } catch (err) {}
+    renderView();
+  });
+  $("rsMine").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-goto]"); if (b) setDate(b.dataset.goto);
+  });
+  $("rsMonthPrev").addEventListener("click", () => setMonth(M.shiftMonth(currentMonth(), -1)));
+  $("rsMonthNext").addEventListener("click", () => setMonth(M.shiftMonth(currentMonth(), 1)));
+  $("rsMonth").addEventListener("change", (e) => { if (M.validMonth(e.target.value)) setMonth(e.target.value); });
+  function setMonth(month) {
+    const dates = M.sheetDates(month);
+    const today = ctx.getToday();
+    setDate(dates.includes(today) ? today : (dates.find((d) => d >= month + "-01") || dates[0]));
+  }
+
+  view.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-rs]");
+    if (!b) return;
+    const op = b.dataset.rs;
+    const month = currentMonth();
+    if (op === "retry") connect();
+    else if (op === "gotoSheet") { R.panel = "sheet"; renderAll(); }
+    else if (op === "template") { try { await downloadWorkbook(month, true); } catch (err) { toast("엑셀 양식을 만들지 못했습니다."); } }
+    else if (op === "exportXlsx") { try { await downloadWorkbook(month, false); } catch (err) { toast("엑셀 파일을 만들지 못했습니다."); } }
+    else if (op === "exportCsv") downloadCsv(month);
+    else if (op === "import") $("rsImportFile").click();
+    else if (op === "clearMonth") {
+      const ok = await confirmDialog("이달 시트 비우기", month + " 근무표 시트의 이름을 모두 지울까요? 담당층 설정은 유지됩니다.", "비우기");
+      if (ok && await saveSheet(month, (s) => { s.days = {}; })) toast("이달 시트를 비웠습니다.");
+    } else if (op === "migrate") {
+      const months = localMonths();
+      let done = 0;
+      for (const m of months) {
+        const local = lsGet("wardBloodDraws.rosterSheet.fallback." + m);
+        if (!local) continue;
+        const norm = M.normalizeSheet(local);
+        const fb = ctx.getFb();
+        try {
+          const data = M.toFirebase(norm);
+          if (!norm.slots) delete data.slots;
+          await fb.set(fb.ref(fb.db, "rosterSheet/" + m), data);
+          lsSet("wardBloodDraws.rosterSheet.fallback." + m, null);
+          done++;
+        } catch (err) { toast("옮기지 못했습니다. 공유 연결을 확인해 주세요."); break; }
+      }
+      if (done) toast(done + "개월 시트를 공유 시트로 옮겼습니다.");
+      renderAll();
+    } else if (op === "discard") {
+      const ok = await confirmDialog("기기 시트 삭제", "이 기기에만 저장된 근무표 시트를 삭제할까요?", "삭제");
+      if (!ok) return;
+      localMonths().forEach((m) => lsSet("wardBloodDraws.rosterSheet.fallback." + m, null));
+      renderAll();
+    } else if (op === "saveSlots") {
+      const next = {};
+      let bad = "";
+      document.querySelectorAll("#rsSettings .rs-slotinput").forEach((inp) => {
+        const raw = inp.value.trim();
+        const norm = raw ? M.legendToTargets(raw) : "";
+        if (raw && !norm) bad = raw;
+        next[inp.dataset.slot] = norm;
+      });
+      if (bad) { toast("'" + bad + "' 에서 병동을 찾지 못했습니다. 예: 161,162 또는 16층(1,2)"); return; }
+      const fbOn = $("rsFallback").checked;
+      $("rsSettings").dataset.html = "";
+      if (await saveSheet(month, (s) => { s.slots = next; s.fallback = fbOn; })) toast("담당층 설정을 저장했습니다.");
+      renderAll();
+    } else if (op === "resetSlots") {
+      const ok = await confirmDialog("기본 범례로 되돌리기", month + " 담당층 설정을 기본 범례(12월 근무표 기준)로 되돌릴까요?", "되돌리기");
+      if (!ok) return;
+      $("rsSettings").dataset.html = "";
+      if (await saveSheet(month, (s) => { s.slots = null; s.fallback = true; })) toast("기본 범례로 되돌렸습니다.");
+      renderAll();
+    }
+  });
+  $("rsImportFile").addEventListener("change", (e) => { const f = e.target.files[0]; e.target.value = ""; importFile(f); });
+
+  async function commitCell(inp) {
+    const ok = await setCell(inp.dataset.date, inp.dataset.slot, inp.value);
+    if (ok) inp.classList.remove("dirty");
+  }
+  ["rsGrid", "rsDayBody"].forEach((id) => {
+    const el = $(id);
+    el.addEventListener("change", (e) => { if (e.target.classList.contains("rs-cell")) commitCell(e.target); });
+    el.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.classList.contains("rs-cell")) { e.preventDefault(); e.target.blur(); } });
+  });
+  $("rsGrid").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-day]");
+    if (b) { R.date = b.dataset.day; R.followToday = R.date === ctx.getToday(); openDayEditor(b.dataset.day); renderDateNav(); }
+  });
+  $("rsDayClose").addEventListener("click", closeDayEditor);
+  $("rsDayDone").addEventListener("click", closeDayEditor);
+  $("rsDayBackdrop").addEventListener("click", closeDayEditor);
+  $("rsDayPrevBtn").addEventListener("click", async () => {
+    const date = R.dayEdit; if (!date) return;
+    const prev = prevSheetDate(date);
+    const src = sheetForDate(prev).days[prev];
+    if (!src || !Object.keys(src).length) { toast(prev + " 근무표가 비어 있습니다."); return; }
+    const ok = await confirmDialog("이전 날 복사", prev + " 근무표를 " + date + "에 복사할까요? 이 날의 기존 이름은 바뀝니다.", "복사");
+    if (!ok) return;
+    const month = M.sheetMonthOf(date);
+    if (await saveSheet(month, (s) => { s.days[date] = { ...src }; })) { renderDayEditor(true); toast("복사했습니다."); }
+  });
+  $("rsDayBody").addEventListener("click", async (e) => {
+    if (e.target.id !== "rsDayClear") return;
+    const date = R.dayEdit; if (!date) return;
+    const ok = await confirmDialog("이 날 비우기", date + " 근무표의 이름을 모두 지울까요?", "비우기");
+    if (!ok) return;
+    if (await saveSheet(M.sheetMonthOf(date), (s) => { delete s.days[date]; })) { renderDayEditor(true); toast("비웠습니다."); }
+  });
+  $("rsImpClose").addEventListener("click", closeImport);
+  $("rsImpCancel").addEventListener("click", closeImport);
+  $("rsImpBackdrop").addEventListener("click", closeImport);
+  $("rsImpSave").addEventListener("click", saveImport);
 
   const images = createRosterImage({
-    ...ctx, importExcel: (file) => {
-      $("rosterSecondary").open = true;
-      importExcel(file);
-    },
+    ...ctx,
+    importExcel: (file) => importFile(file),
     isReady: () => R.initialized,
   });
+  // 원본 사진 영역은 접어 둔 '원본 근무표 사진' 안에 배치
+  const anchor = $("rosterNoticeAnchor");
+  const imgSection = $("rosterImageSection");
+  if (anchor && imgSection) anchor.parentElement.appendChild(imgSection);
 
   return {
     connect() {
@@ -997,18 +823,19 @@ export function createRoster(ctx) {
       connect();
       images.ready();
     },
-    render,
+    render: renderAll,
     renderWardHint,
+    assigneeText,
     open() {
       if (ctx.getMode() === "firebase" && R.status === "local") connect();
-      render();
+      images.setMonth(currentMonth());
+      renderAll();
       images.open();
     },
     rollover(prev, now) {
-      if (prev.slice(0, 7) !== now.slice(0, 7) && R.month === prev.slice(0, 7) && !R.imp && !R.editing && !images.busy()) {
-        R.month = now.slice(0, 7);
-      }
-      render();
+      if (R.followToday) R.date = now;
+      images.setMonth(currentMonth());
+      renderAll();
     },
   };
 }

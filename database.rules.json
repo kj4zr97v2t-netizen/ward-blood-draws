@@ -7,34 +7,20 @@
         ".validate": "$date.matches(/^\\d{4}-\\d{2}-\\d{2}$/)",
         "$ward": {
           ".validate": "!newData.exists() || newData.hasChildren(['status', 'count'])",
-          "status": { ".validate": "newData.isString() && newData.val().matches(/^(none|progress|done|other)$/)" },
-          "count": { ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 999" },
-          "barcode": { ".validate": "newData.isString() && newData.val().matches(/^(O|partial|X)$/)" },
-          "tag": { ".validate": "newData.isString() && newData.val().matches(/^(Help|last)$/)" },
-          "memo": { ".validate": "newData.isString() && newData.val().length <= 200" },
-          "updatedAt": { ".validate": "newData.isNumber()" },
-          "$other": { ".validate": false }
-        }
-      }
-    },
-    "roster": {
-      ".read": true,
-      ".write": true,
-      "$month": {
-        ".validate": "$month.matches(/^\\d{4}-\\d{2}$/)",
-        "$entry": {
-          ".validate": "$entry.matches(/^[A-Za-z0-9_-]{1,80}$/) && newData.hasChildren(['name'])",
-          "name": {
-            ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 40"
+          "status": {
+            ".validate": "newData.isString() && newData.val().matches(/^(none|progress|done|other)$/)"
           },
-          "date": {
-            ".validate": "newData.isString() && newData.val().length == 10 && newData.val().matches(/^\\d{4}-\\d{2}-\\d{2}$/) && newData.val().beginsWith($month + '-')"
+          "count": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 999"
           },
-          "area": {
-            ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 100"
+          "barcode": {
+            ".validate": "newData.isString() && newData.val().matches(/^(O|partial|X)$/)"
           },
-          "note": {
-            ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 200"
+          "tag": {
+            ".validate": "newData.isString() && newData.val().matches(/^(Help|last)$/)"
+          },
+          "memo": {
+            ".validate": "newData.isString() && newData.val().length <= 200"
           },
           "updatedAt": {
             ".validate": "newData.isNumber()"
@@ -57,6 +43,263 @@
           ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
         },
         "uploadedAt": {
+          ".validate": "newData.isNumber()"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+    "rosterSheet": {
+      ".read": true,
+      ".write": true,
+      "$month": {
+        ".validate": "$month.matches(/^\\d{4}-\\d{2}$/)",
+        "days": {
+          "$date": {
+            ".validate": "$date.matches(/^\\d{4}-\\d{2}-\\d{2}$/)",
+            "g1": {
+              "r1": {
+                "L": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "R": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "r2": {
+                "L": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "R": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "r3": {
+                "L": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "R": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "g2": {
+              "r1": {
+                "L": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "R": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "r2": {
+                "L": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "R": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "r3": {
+                "L": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "R": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "g3": {
+              "r1": {
+                "L": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "R": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "r2": {
+                "L": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "R": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "r3": {
+                "L": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "R": {
+                  ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20"
+                },
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
+        "slots": {
+          "g1": {
+            "r1": {
+              "L": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "R": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "r2": {
+              "L": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "R": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "r3": {
+              "L": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "R": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "$other": {
+              ".validate": false
+            }
+          },
+          "g2": {
+            "r1": {
+              "L": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "R": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "r2": {
+              "L": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "R": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "r3": {
+              "L": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "R": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "$other": {
+              ".validate": false
+            }
+          },
+          "g3": {
+            "r1": {
+              "L": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "R": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "r2": {
+              "L": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "R": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "r3": {
+              "L": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "R": {
+                ".validate": "newData.isString() && newData.val().length <= 120 && newData.val().matches(/^[0-9,분만실]*$/)"
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "$other": {
+              ".validate": false
+            }
+          },
+          "$other": {
+            ".validate": false
+          }
+        },
+        "fallback": {
+          ".validate": "newData.isBoolean()"
+        },
+        "updatedAt": {
           ".validate": "newData.isNumber()"
         },
         "$other": {
