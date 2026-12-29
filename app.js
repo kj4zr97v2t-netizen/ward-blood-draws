@@ -246,7 +246,10 @@ async function writeWard(date, ward, rec) {
   if (state.mode === "firebase") {
     try {
       if (rec === null) await fb.remove(fb.ref(fb.db, `daily/${date}/${ward}`));
-      else await fb.set(fb.ref(fb.db, `daily/${date}/${ward}`), rec);
+      else {
+        const clean = Object.fromEntries(Object.entries(rec).filter(([, v]) => v !== "" && v !== null && v !== undefined));
+        await fb.set(fb.ref(fb.db, `daily/${date}/${ward}`), clean);
+      }
       return true;
     } catch (e) {
       console.error("Firebase write error", e);
