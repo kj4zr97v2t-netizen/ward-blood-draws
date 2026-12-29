@@ -14,3 +14,6 @@ export const FIREBASE_CONFIG = {
 // 간단한 입장 PIN. 비워 두면 잠금 화면 없이 바로 열립니다.
 // 주의: 이 값은 브라우저에 전달되는 코드에 들어 있으므로 강력한 보안 수단은 아닙니다.
 export const APP_PIN = "";
+
+// 카카오 개발자 앱의 JavaScript 키. 비워 두면 휴대폰 기본 공유창 또는 복사를 사용합니다.
+export const KAKAO_JS_KEY = "";

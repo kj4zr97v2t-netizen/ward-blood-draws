@@ -1,5 +1,7 @@
 // 병동 채혈 현황 — Firebase Realtime Database 실시간 동기화 / 미리보기(localStorage) 모드
 import { FIREBASE_CONFIG, APP_PIN } from "./firebase-config.js";
+import { createRoster } from "./roster.js?v=20261229";
+import { createShare } from "./share.js?v=20261229";
 
 /* ---------------- 병동 목록 ---------------- */
 const GROUPS = [
@@ -34,6 +36,7 @@ const state = {
 };
 
 let fb = null; // { db, ref, set, remove, onValue, update }
+let roster = null;
 
 /* ---------------- KST 날짜 유틸 ---------------- */
 function kstToday() {
@@ -223,7 +226,7 @@ async function initFirebase() {
   ]);
   const app = initializeApp(FIREBASE_CONFIG);
   const db = dbMod.getDatabase(app);
-  fb = { db, ref: dbMod.ref, set: dbMod.set, remove: dbMod.remove, onValue: dbMod.onValue };
+  fb = { db, ref: dbMod.ref, set: dbMod.set, remove: dbMod.remove, onValue: dbMod.onValue, update: dbMod.update };
 
   dbMod.onValue(dbMod.ref(db, ".info/connected"), (snap) => {
     state.connected = snap.val() === true;
@@ -360,6 +363,7 @@ function openSheet(ward) {
   $("countInput").value = rec.count;
   $("sheetMeta").textContent = rec.updatedAt ? `마지막 수정 ${kstTime(rec.updatedAt)}` : "";
   syncSheetPills();
+  roster?.renderWardHint();
   $("sheetBackdrop").classList.remove("hidden");
   $("sheet").classList.remove("hidden");
   document.body.classList.add("sheet-open");
@@ -650,9 +654,11 @@ function setView(v) {
   state.view = v;
   $("viewWards").classList.toggle("hidden", v !== "wards");
   $("viewStats").classList.toggle("hidden", v !== "stats");
+  $("viewRoster").classList.toggle("hidden", v !== "roster");
   document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
   window.scrollTo(0, 0);
   if (v === "stats") renderStats();
+  if (v === "roster") roster?.open();
 }
 
 function renderAll() {
@@ -667,7 +673,9 @@ function checkDateRollover() {
   if (t !== state.today) {
     const prevMonth = state.month === state.today.slice(0, 7);
     const prevYear = state.year === state.today.slice(0, 4);
+    const prevToday = state.today;
     state.today = t;
+    roster?.rollover(prevToday, t);
     if (prevMonth) state.month = t.slice(0, 7);
     if (prevYear) state.year = t.slice(0, 4);
     if (state.editing && state.editing.date !== t) closeSheet();
@@ -724,7 +732,7 @@ function bindEvents() {
     const b = e.target.closest(".seg");
     if (!b) return;
     state.period = b.dataset.period;
-    document.querySelectorAll(".seg").forEach((s) => s.classList.toggle("active", s === b));
+    document.querySelectorAll("#periodSwitch .seg").forEach((s) => s.classList.toggle("active", s === b));
     renderStats();
   });
   $("monthPicker").addEventListener("change", (e) => { if (/^\d{4}-\d{2}$/.test(e.target.value)) { state.month = e.target.value; renderStats(); } });
@@ -787,9 +795,21 @@ function setupLock() {
 }
 
 /* ---------------- 시작 ---------------- */
+function initExtras() {
+  roster = createRoster({
+    $, esc, toast, confirmDialog, kstWeekday, shiftMonth, csvCell,
+    getToday: () => state.today,
+    getMode: () => state.mode,
+    getFb: () => fb,
+    getEditingWard: () => state.editing?.ward || null,
+  });
+  createShare({ $, toast, checkDateRollover, getToday: () => state.today, WARDS, dayStats, getRecord, kstWeekday });
+}
+
 async function main() {
   await setupLock();
   bindEvents();
+  initExtras();
 
   if (firebaseConfigured()) {
     state.mode = "firebase";
@@ -807,6 +827,7 @@ async function main() {
     renderSync();
   }
 
+  roster.connect();
   await loadChartLib();
   renderAll();
 }

@@ -9,8 +9,24 @@
 <meta name="apple-mobile-web-app-title" content="병동 채혈 현황">
 <meta name="robots" content="noindex">
 <title>병동 채혈 현황</title>
+<meta name="description" content="병동별 채혈 현황과 월별 채혈자 명단을 함께 확인하는 화면입니다.">
+<link rel="canonical" href="https://kj4zr97v2t-netizen.github.io/ward-blood-draws/">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="ko_KR">
+<meta property="og:site_name" content="병동 채혈 현황">
+<meta property="og:title" content="병동 채혈 현황">
+<meta property="og:description" content="병동별 채혈 현황과 월별 채혈자 명단을 함께 확인하는 화면입니다.">
+<meta property="og:url" content="https://kj4zr97v2t-netizen.github.io/ward-blood-draws/">
+<meta property="og:image" content="https://kj4zr97v2t-netizen.github.io/ward-blood-draws/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="병동 채혈 현황">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="병동 채혈 현황">
+<meta name="twitter:image" content="https://kj4zr97v2t-netizen.github.io/ward-blood-draws/og-image.png">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2315803d'/%3E%3Cpath d='M32 12c-7 10-13 17-13 25a13 13 0 0 0 26 0c0-8-6-15-13-25z' fill='white'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="styles.css?v=20261229">
 </head>
 <body>
 <!-- PIN lock -->
@@ -55,6 +71,13 @@
     <!-- 병동 -->
     <section id="viewWards" class="view">
       <div id="previewNote" class="preview-note hidden">미리보기 모드: 입력 내용은 이 기기에만 저장되며, 예시 데이터가 들어 있습니다. <button id="clearSamples" class="linklike" type="button">예시 데이터 지우기</button></div>
+      <div class="share-row">
+        <span>오늘의 병동 채혈</span>
+        <button id="shareBtn" class="share-btn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.5 9.5 9.5 0 0 1-4-.9L3 21l1.9-4.5A8.1 8.1 0 0 1 3 11.5 8.5 8.5 0 0 1 12 3a8.5 8.5 0 0 1 9 8.5z"/></svg>
+          카톡 공유
+        </button>
+      </div>
       <div class="chips" id="filterChips" role="tablist" aria-label="병동 필터">
         <button class="chip active" data-filter="all" type="button">전체</button>
         <button class="chip" data-filter="active" type="button">진행 · 특이</button>
@@ -64,6 +87,9 @@
       <div id="wardGroups"></div>
       <div id="noMatch" class="empty-msg hidden">해당하는 병동이 없습니다.</div>
     </section>
+
+    <!-- 담당층 -->
+    <section id="viewRoster" class="view hidden"></section>
 
     <!-- 통계 -->
     <section id="viewStats" class="view hidden">
@@ -117,6 +143,10 @@
     <button class="nav-btn active" data-view="wards" type="button">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v16M16 9h3a2 2 0 0 1 2 2v10M2 21h20M7 7h2M11 7h2M7 11h2M11 11h2M7 15h2M11 15h2M9 21v-3h1"/></svg>
       <span>병동</span>
+    </button>
+    <button class="nav-btn" data-view="roster" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+      <span>담당층</span>
     </button>
     <button class="nav-btn" data-view="stats" type="button">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
@@ -172,12 +202,22 @@
       <label class="field-label" for="memoInput">메모</label>
       <textarea id="memoInput" rows="2" maxlength="200" placeholder="특이사항 입력"></textarea>
     </div>
+    <div id="wardRosterHint" class="ward-roster-hint hidden"></div>
     <div id="sheetMeta" class="sheet-meta"></div>
   </div>
   <div class="sheet-foot">
     <button id="resetWard" class="btn ghost" type="button">이 병동 초기화</button>
     <button id="saveWard" class="btn primary" type="button">저장</button>
   </div>
+</div>
+
+<!-- 공유 내용 직접 복사 -->
+<div id="shareBackdrop" class="backdrop hidden"></div>
+<div id="shareSheet" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="shareTitle">
+  <div class="sheet-handle" aria-hidden="true"></div>
+  <div class="sheet-head"><h2 id="shareTitle" class="sheet-title">카톡 공유</h2><button id="shareClose" class="icon-btn" type="button" aria-label="닫기">✕</button></div>
+  <div class="sheet-body"><div class="field"><label class="field-label" for="shareText">아래 내용을 복사해 카톡방에 붙여 넣으세요.</label><textarea id="shareText" rows="7" readonly></textarea></div></div>
+  <div class="sheet-foot single"><button id="shareCopy" class="btn primary" type="button">복사하기</button></div>
 </div>
 
 <!-- Confirm dialog -->
@@ -194,6 +234,6 @@
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-<script type="module" src="app.js"></script>
+<script type="module" src="app.js?v=20261229"></script>
 </body>
 </html>
